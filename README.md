@@ -1,154 +1,190 @@
 # Pathfinder 2.0 — Intelligent Routing and Algorithm Simulation Platform
 
-An interactive, modular, production-hardened geospatial routing, algorithm visualization, simulation, and benchmarking platform built with **Next.js 16 (App Router)**, **React 19**, **TypeScript**, **Tailwind CSS v4**, **Zustand**, **Leaflet**, and **Web Workers**.
+An interactive, modular geospatial routing, street-level algorithm visualization, dynamic traffic simulation, and benchmarking platform built with **Next.js 16 (App Router + Turbopack)**, **React 19**, **TypeScript**, **Tailwind CSS v4**, **Zustand**, **Leaflet**, and **Web Workers**.
 
 ---
 
-## Core Capabilities
+## Key Features
 
-### 1. Real Road-Network Simulator (`/`)
-- **Multi-Component Reverse-CSR Graph (`RoadGraph`)**: Preserves original OSM node IDs, connected components (`componentIds`), highway classes, access flags (`driving`, `cycling`, `walking` including pedestrian one-way contraflow), speeds, geometry polylines, and OSM turn restrictions (`prohibitedTurns` via edge-state search).
-- **Travel Profiles & Objectives**: Shortest physical distance (`shortest`) and minimum travel time (`fastest`) across Drive, Bike, and Walk modes.
-- **Nearest-Edge Snapping & Inspection**: Project clicks to intersections (`snap`) and road polylines (`snapToEdge`) with intersection/edge inspection panels.
-- **Checkpointed Canvas 2D Replay Engine**: Viewport-culled edge rendering, zoom-adaptive stroke detail, periodic offscreen checkpoints (`ReplayCheckpointManager`) for fast backward scrubbing, and `none | compact | full` recording levels.
-- **Off-Thread Web Worker Compute**: Graph building, rasterization, routing, benchmarking, and spatial analysis execute in `src/workers/compute.worker.ts` with immediate terminate-and-respawn cancellation.
-- **Policy-Compliant OSM Integration & Offline Cache**:
-  - Explicit-submit Nominatim geocoding (no keystroke autocomplete spam) with serialized `1 req/sec` upstream throttling and bounded LRU caching.
-  - Configurable Overpass `[out:json]` extraction with bounding-box validation, host allowlists, way caps, and retry backoff.
-  - Two-tier Memory LRU + browser **IndexedDB** (`DatasetCacheManager`) + bundled offline city extracts via `/datasets`.
+### 1. Street-Level Road Network Simulator (`/`)
+- **Reverse-CSR Geospatial Graph (`RoadGraph`)**: Preserves original OpenStreetMap node IDs, connected components (`componentIds`), highway classes, speed limits, surface geometry polylines, travel-profile access flags (`driving`, `cycling`, `walking` including pedestrian contraflow on residential/living/footway links), and OSM turn restrictions (`prohibitedTurns` solved via turn-aware edge-state search).
+- **Real Street Visualization (No Grid Overlay on `/`)**: Vector road polylines render across **5 stacked Canvas 2D layers**:
+  1. **Base Road Network** — cached across frames; distinguishes profile-accessible roads from restricted/inaccessible roads in dark muted gray.
+  2. **Settled Exploration** — incrementally painted and periodically checkpointed (`ReplayCheckpointManager`) so backward timeline scrubbing is instant without redrawing the full history (`exploredOpacity` slider).
+  3. **Active Frontier & Pulses** — progressive polyline painting along edges (`drawPartialProjectedEdge`), expanding intersection pulses, and distinct compact vs. full recording highlights.
+  4. **Routes Layer** — amber dashed **Candidate Routes**, bright green **Optimal Route**, and color-coded **Alternative Routes** (`Alt 1`–`Alt 9`) with interactive selection/isolation.
+  5. **Markers & Topology Layer** — Start/End markers, dashed **snapping offset lines** showing click-to-intersection projection, and pulsing white **frontier meeting points**.
+- **Elapsed-Time Wall-Clock Playback**: Drives animations strictly from active foreground elapsed milliseconds (`advancePlaybackByElapsedTime`), suspending automatically when backgrounded (`visibilitychange`) without 100ms delta clamping loss. Includes presets (**Quick 10s**, **Normal 30s**, **Detailed 60s**, **Deep 120s**, **Custom**, **Auto 8–15s / Unrestricted**), speed multipliers (**`0.25x`–`10x`** & **`Instant`**), and **`Skip to result`**.
+- **Turn-by-Turn Instructions & Export**: Generates street-named maneuver directions (`generateTurnByTurnInstructions`) from geometry bearings at shared intersections, and exports run metrics and alternatives as **JSON** and **CSV**.
+- **Off-Thread Web Worker Compute**: Network construction, rasterization, routing, Yen's K-shortest paths, benchmarking, and geospatial analysis run inside `src/workers/compute.worker.ts` with immediate termination & worker respawn on cancellation.
 
-### 2. Implemented Algorithms
-| Domain | Algorithms |
+### 2. Three Exploration Modes
+| Mode | Purpose & Search Behavior |
 |---|---|
-| **Grid Algorithms** | A* (lexicographic `(f, h, id)`), Dijkstra, BFS, DFS, Greedy Best-First, Bidirectional BFS, Bidirectional Dijkstra, Weighted A* (`w = 1.5`), **Jump Point Search (JPS)** (8-dir uniform grids across both corner policies) |
-| **Road Graph Algorithms** | A*, Dijkstra (incl. edge-state turn restrictions), BFS, DFS, Greedy Best-First, Bidirectional BFS, Bidirectional Dijkstra, Weighted A*, **Yen's K-Shortest Loopless Paths**, **Lifelong Planning A\* (LPA\*)**, **D\* Lite** |
+| **Mode A — Efficient Search** | Preserves minimal textbook termination criteria (e.g., $\min Q_F + \min Q_B \ge \mu$ for Bidirectional Dijkstra) to expand only what is mathematically required. |
+| **Mode B — Deep Exploration *(Default)*** | Balanced educational traversal recording **candidate bridge routes**, **frontier meeting events**, and optional **post-optimality extended coverage (`0–50%`)** while preserving the exact optimal path. |
+| **Mode C — Full Network Exploration** | Explores every reachable eligible street in the loaded region under active travel profile & turn restrictions (including side roads and dead ends), reports reachable network coverage `%`, ignores disconnected islands honestly, and preserves/reveals the exact optimal Start→End route. Also includes dedicated **Full Network Sweep** (`full_bfs` / `full_dfs`) when no destination is set. |
 
-### 3. Specialized Workspaces
-- **Algorithm Comparison Lab (`/compare`)**: Side-by-side synchronized Leaflet panels (`2–4` algorithms on an identical immutable graph), fairness validation warnings for weighted vs unweighted mixes, compute-vs-playback separation, shared and independent timeline scrubbing, exploration heatmaps, and optimality gap calculation.
-- **Benchmarking Lab (`/benchmark`)**: Off-thread Web Worker benchmark runner across bundled or scalable synthetic street networks (`12×12`, `30×30`, `50×50`), seeded origin-destination pairs, configurable warm-ups/repetitions, `recordingLevel: 'none'` overhead control, `performance.now()` median/p95 stats, chart visualizations, and downloadable **CSV / JSON** experiment reports.
-- **Grid Laboratory (`/sandbox`)**: Custom dimensions (`5×5` to `80×80`), weighted terrain (`2×–10×`), ordered multi-waypoints, 4/8-dir + corner-cutting policies, seeded Random Obstacles / Recursive Division / Randomized Prim's mazes, undo/redo history, heuristic comparisons, and schema-validated JSON import/export.
-- **Interactive Learning Mode (`/learn`)**: Editable 12×12 inspection grid with live parent pointers, synchronized pseudocode line highlighting, frontier open-set table, per-node `(g, h, f)` inspection, relaxation explanations, and complexity guides.
-- **Dynamic Scenarios Studio (`/scenarios`)**: Immutable `ScenarioOverlay` engine (road closures, reopenings, simulated congestion/construction, scheduled timeline events), deterministic seeds, explicit *Simulated Traffic Only* labeling, validated JSON import/export, and **Full Dijkstra vs LPA\* vs D\* Lite** replanning comparisons.
-- **Geospatial Analysis & Optimization (`/analysis`)**: Multi-tier time/distance isochrones, connected-component & highway topology stats, multi-waypoint leg routing, Yen alternative routes with overlap %, bounded OD distance/time matrices ($N \le 16$), and bounded TSP / delivery experiments explicitly distinguishing **Exact Held-Karp DP ($N \le 10$)** from **Heuristic Nearest-Neighbor + 2-Opt ($N \le 16$)**.
-- **Dataset Manager (`/datasets`)**: Inspect, load, and delete locally cached IndexedDB road networks or load bundled offline extracts.
+### 3. Routing Objectives & Supported Algorithms
+- **Shortest Distance (`shortest`)**: Edge cost = physical length in meters. Admissible haversine lower bound for A*.
+- **Fastest Route (`fastest`)**: Edge cost = travel time in seconds (`length / profileSpeed`). Admissible time lower bound scaled by maximum permitted graph speed.
+- **Minimum-Hop / Unweighted**: **BFS** & **Bidirectional BFS** minimize traversed edge count rather than distance or time, clearly labeled in the UI and optimality explanation panel.
+
+| Algorithm | Domains | Guarantee (`shortest` / `fastest`) | Forward (`→`) | Reverse (`←`) | Bidirectional (`⇄`) |
+|---|---|---|---|---|---|
+| **A\*** | Road Graph & Grid | **Optimal** | Yes | Yes | Yes (`Bi-A*`) |
+| **Dijkstra's** | Road Graph & Grid | **Optimal** | Yes | Yes | Yes (`Bi-Dijkstra`) |
+| **Bidirectional A\* *(Default)*** | Road Graph & Grid | **Optimal** | Uses `A*` | Uses `A*` | Yes (Balanced potentials + $\mu$ bound) |
+| **Bidirectional Dijkstra** | Road Graph & Grid | **Optimal** | Uses `Dijkstra` | Uses `Dijkstra` | Yes ($\text{top}_F + \text{top}_B \ge \mu$) |
+| **Yen's K-Shortest Paths** | Road Graph | **Optimal Top-K** | Yes | No | No |
+| **Lifelong Planning A\* (LPA\*)** | Road Graph | **Optimal (Incremental)** | Yes | Yes | No |
+| **D\* Lite** | Road Graph | **Optimal (Incremental)** | Yes | Yes | No |
+| **Weighted A\* ($\varepsilon = 1.5$)** | Road Graph & Grid | **Bounded Suboptimal ($\le 1.5\times$)** | Yes | Yes | Gated |
+| **BFS / Bidirectional BFS** | Road Graph & Grid | **Optimal Equal-Cost / Min-Hop Only** | Yes | Yes | Yes |
+| **Greedy Best-First** | Road Graph & Grid | **Not Optimal** | Yes | Yes | Gated |
+| **DFS** | Road Graph & Grid | **Not Optimal (Reachability Demo)** | Yes | Yes | Gated |
+| **Jump Point Search (JPS)** | 8-Dir Uniform Grid | **Optimal (Grid Only)** | Yes | No | No |
+| **Full Network Sweep (`full_bfs` / `full_dfs`)** | Road Graph | **Component Reachability** | Yes | Gated | Gated |
+
+### 4. Multiple Alternative Routes
+- Powered by turn-restriction-aware **Yen's K-Shortest Loopless Paths**: compute **Best Only**, **Top 3**, **Top 5**, or **Up to 10 Routes**.
+- Each alternative is independently verified via `verifyLegalGraphPath`, includes total distance, estimated travel time, **% cost difference** vs. best route, and **% shared-edge overlap**, with optional **Diversity Filtering** (`<= 85%` overlap threshold) and click-to-highlight/isolate controls.
+
+### 5. Specialized Workspaces
+- **Algorithm Comparison Lab (`/compare`)**: Side-by-side synchronized maps comparing 2–4 algorithms on an identical immutable graph, automated weighted vs. unweighted fairness warnings, optimality gap calculation, and separated compute vs. playback timers.
+- **Benchmarking Lab (`/benchmark`)**: Off-thread Web Worker benchmark runner across bundled city extracts or scalable synthetic networks (`12×12`, `30×30`, `50×50`), seeded node pairs, warm-up runs, `recordingLevel: 'none'` purity mode, median/p95 stats, interactive charts, and downloadable **CSV / JSON** experiment exports.
+- **Grid Laboratory (`/sandbox`)**: Educational raster sandbox (`5×5` to `80×80`), weighted terrain (`2×–10×`), multi-waypoint legs, 4/8-directional & corner-cutting policies, deterministic **Recursive Division** & **Randomized Prim's** mazes, undo/redo, and schema-validated JSON import/export.
+- **Interactive Learning Mode (`/learn`)**: Editable 12×12 inspection grid with live parent pointers, synchronized pseudocode highlighting, open-set frontier queue viewer, per-cell `(g, h, f)` inspection, and complexity explanations.
+- **Dynamic Scenarios Studio (`/scenarios`)**: Immutable `ScenarioOverlay` traffic/closure simulator (road closures, reopenings, congestion, construction delays, scheduled events) explicitly labeled **Simulated Traffic Only**, comparing **Full Dijkstra vs. LPA\* vs. D\* Lite** replanning latency.
+- **Geospatial Analysis & Optimization (`/analysis`)**: Distance/time isochrones, connected-component & highway breakdowns, multi-waypoint routing, bounded OD matrices ($N \le 16$), and TSP tours explicitly distinguishing **Exact Held-Karp DP ($N \le 10$)** from **Heuristic Nearest-Neighbor + 2-Opt ($N \le 16$)**.
+- **Dataset Manager (`/datasets`)**: Inspect, load, and clear IndexedDB cached street extracts or launch **Offline Bundled City Extracts** (Central Paris, Manhattan Grid, Tokyo Shibuya) without network access.
+- **Design System (`/design`)**: Reference gallery for surface, border, typography, and theme visualization tokens.
 
 ---
 
-## Architecture Overview
+## Appearance: Light, System & Dark Modes + Accessibility
+
+Pathfinder 2.0 supports **Light**, **System**, and **Dark** appearance modes plus a **Color-Blind Friendly Palette**:
+- **3-Way Theme Switcher (`TopBar`)**: Switch seamlessly between **Light**, **System** (follows OS `prefers-color-scheme: dark` live via `MediaQueryList` listener), and **Dark**.
+- **Zero-Flash Initialization (`src/app/layout.tsx`)**: Restores persisted `theme` (`'light' | 'dark' | 'system'`, defaulting to `'system'`) and `palette` before React hydration using Next.js `<Script id="theme-init" strategy="beforeInteractive">`.
+- **Token-Driven UI & Map Contrast (`src/app/globals.css`)**: Synchronizes `color-scheme` CSS properties, dark Leaflet tile filter contrast styling, high-contrast Canvas 2D exploration colors (Cyan/Yellow forward, Purple/Magenta reverse, White shared overlap, Amber dashed candidate, Bright Green optimal route), and optional **Okabe-Ito color-blind palette** (`data-palette="cb"`).
+
+---
+
+## Custom-Box & Street Exploration Workflow
+
+1. **Select Region (Sidebar Section 1)**:
+   - Press **`B`** or click **Draw custom rectangle (B)** to drag a rectangle or click two opposite corners (`Esc` cancels cleanly without firing a request).
+   - Or click **Use map view (~1.2 km²)**, **Expand (+50%)**, **Fit Start–End**, or load an offline city extract via **Datasets (`/datasets`)** or **Load Offline Paris Demo**.
+2. **Place Start & Destination (Section 2)**:
+   - Click the map to snap endpoints to the nearest legal street intersection (`snapToEdge` penalizes tiny isolated fragments and shows exact vs. snapped coordinates + offset distance in meters).
+   - If endpoints sit outside the loaded box, click **Snap endpoints into box** or run directly to auto-expand the corridor.
+3. **Configure & Explore (Sections 3–8)**:
+   - Choose Travel Profile, Algorithm, Direction, Objective, Exploration Mode (**A / B / C**), Visualization Presets/Speed, and Alternatives (**Best / Top 3 / Top 5 / Up to 10**), then click **Run road exploration (R)** (or **Explore this box**).
+4. **Inspect Live Stats & Structured Results (Sections 9–10)**:
+   - Watch **Recorded Events** vs. **Unique Explored Edges**, **Visited Intersections**, **Reachable Coverage %**, separated timings (`Network fetch`, `Graph build`, `Algorithm compute`, `Alternatives compute`, `Active playback`, `Live FPS`), live directional street feed, Turn-by-Turn directions, plain-English **Optimality Guarantee Analysis**, and **Export JSON / CSV**.
+
+### Keyboard Shortcuts
+- **`B`**: Toggle custom bounding-box drawing mode
+- **`R`**: Run road exploration (or replay completed simulation)
+- **`Space`**: Play / Pause exploration animation
+- **`ArrowLeft` / `ArrowRight`**: Step backward / forward by 25 exploration events
+- **`Esc`**: Cancel active box drawing or abort running network/worker job
+
+---
+
+## API Resilience, Load Balancing & Multi-Tier Caching
+
+- **Cache-First Server Dispatch (`/api/roads`)**: Normalized bounding-box keys (`4` decimal places) are checked in the bounded server LRU cache (1h fresh / 24h stale fallback) and checked for covering-region containment **before** consuming upstream Overpass rate-limit tokens (`X-Cache: HIT`).
+- **Load Balancer & Circuit Breaker (`src/infrastructure/network/loadBalancer.ts`, `overpassService.ts`)**: Single-flight deduplication prevents duplicate parallel Overpass hits; `open` or `Retry-After`-cooled mirrors are skipped immediately; structured errors (`LOCAL_RATE_LIMITED`, `UPSTREAM_RATE_LIMITED`, `UPSTREAM_TIMEOUT`, `NETWORK_UNAVAILABLE`, `AREA_TOO_LARGE`) propagate to the UI with live retry countdown timers and non-destructive preservation of previously loaded road extracts.
+- **Policy-Compliant Geocoding (`/api/geocode`)**: Explicit-submit Nominatim search (no per-keystroke autocomplete spam), serialized `1 req/sec` upstream throttling, LRU caching, and `User-Agent` identification.
+- **System Health Diagnostics (`/api/health`)**: Live endpoint circuit states, latency EWMA, and rate-limiter token telemetry surfaced in the **API & Load Balancer** diagnostic modal.
+
+---
+
+## Architecture Layout
 
 ```text
 src/
-├── domain/          # Pure TypeScript engines (no React/Zustand/Leaflet/DOM deps)
-│   ├── analysis/    # OD matrices, isochrones, network stats, multi-waypoint, TSP
-│   ├── benchmark/   # Synthetic networks, seeded multi-pair stats, CSV/JSON export
-│   ├── comparison/  # Fairness validation, optimality gap, multi-algo comparison
-│   ├── grid/        # Maze generators, Grid Lab JSON validator, heuristic comparisons
-│   ├── learn/       # Educational step traces & synchronized pseudocode metadata
-│   ├── routing/     # Unified algorithm capability registry
-│   └── scenario/    # Immutable ScenarioOverlay, PRNG, replanning diff, JSON schema
+├── app/                     # Next.js 16 App Router pages & /api/{roads,geocode,health} routes
+├── components/              # TopBar (Light/System/Dark), HomeWorkspaceStrip, Sidebar (10 sections),
+│                            # RoadExplorationCanvas (5 layers), TimelineBar, MapView, Legend, UI primitives
+├── domain/                  # Pure TypeScript domain engines (no React/Zustand/Leaflet/DOM imports)
+│   ├── analysis/            # Isochrones, OD matrices, network topology stats, multi-waypoint, TSP
+│   ├── benchmark/           # Synthetic networks, seeded multi-pair runs, statistical aggregation
+│   ├── comparison/          # Weighted vs unweighted fairness checks & optimality gap analysis
+│   ├── grid/                # Maze generators, Grid Lab JSON schema validator, heuristic comparison
+│   ├── learn/               # Educational trace capture & synchronized pseudocode metadata
+│   ├── routing/             # Algorithm registry, direction support, edge state, turn-by-turn, box helpers
+│   └── scenario/            # Immutable ScenarioOverlay engine & JSON validation
+├── infrastructure/
+│   ├── cache/               # Two-tier Memory LRU + IndexedDB dataset persistence + covering lookup
+│   ├── datasets/            # Bundled offline city extracts
+│   ├── network/             # Overpass service, mirror load balancer / circuit breaker, rate limiters
+│   └── workers/             # Strongly typed WorkerClient + transferable protocol + cancel/respawn
 ├── lib/
-│   ├── algorithms/  # Grid & RoadGraph solvers, PriorityQueue, LPA*/D* Lite/KeyedHeap
-│   ├── data/        # Geo math, CSR RoadGraph builder, rasterizer, SpatialIndex
-│   └── viz/         # Viewport-culled Canvas 2D renderer & playback controller
-├── rendering/       # ReplayCheckpointManager for fast backward timeline scrubbing
-├── infrastructure/  # Two-tier IndexedDB cache, bundled extracts, typed WorkerClient
-├── workers/         # compute.worker.ts (network build, routing, benchmark, analysis)
-├── store/           # Zustand state + narrow domain selectors
-├── components/      # Section 5 UI kit, TopBar, Sidebar, MapView, Compare/Scenario/Analysis maps
-└── app/             # App Router pages + /api/geocode & /api/roads server routes
+│   ├── algorithms/          # Grid & RoadGraph solvers, Mode A/B/C drivers, Yen's K-SP, LPA*, D* Lite
+│   ├── data/                # Geo math, CSR RoadGraph builder, rasterizer, SpatialIndex & snapping
+│   ├── utils/               # Dynamic theme CSS-variable reader & color utilities
+│   └── viz/                 # Elapsed-time playbackTiming engine, useRoadPlayback hook, Canvas renderers
+├── rendering/               # ReplayCheckpointManager for instant backward canvas scrubbing
+├── store/                   # Zustand global state (useSimStore) & narrow shallow selectors
+└── workers/                 # compute.worker.ts (network build, routing, benchmark, analysis)
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/AUDIT.md](docs/AUDIT.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/PERFORMANCE_BASELINE.md](docs/PERFORMANCE_BASELINE.md), and [DECISIONS.md](DECISIONS.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/AUDIT.md](docs/AUDIT.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/PERFORMANCE_BASELINE.md](docs/PERFORMANCE_BASELINE.md), and [DECISIONS.md](DECISIONS.md) (`ADR-001`–`ADR-022`).
 
 ---
 
 ## Getting Started
 
 ### Prerequisites
-- **Node.js 22+** (verified on `v24.18.0`) and **npm**
-- No mandatory paid API keys or database required (`NOMINATIM_USER_AGENT` and `OVERPASS_API_URL` configured cleanly in `.env.example`).
+- **Node.js 22+** and **npm**
+- Optional environment customization in `.env.local` (see `.env.example` for `NOMINATIM_USER_AGENT` and `OVERPASS_API_URL`; no database or paid API key required).
 
 ```bash
 # 1. Install dependencies from lockfile
 npm ci
 
-# 2. Optional: copy environment configuration
+# 2. Optional: copy default environment variables
 cp .env.example .env.local
 
 # 3. Start local development server (Turbopack)
 npm run dev
 ```
 
-### Verification & Testing Scripts
+Open `http://localhost:3000` in your browser.
+
+---
+
+## Verification & Testing Scripts
+
 ```bash
-npm run lint        # ESLint static checks
-npm run typecheck   # Strict TypeScript check (tsc --noEmit)
-npm test            # Vitest unit & integration suite (18 files, 102 tests)
-npm run build       # Production Next.js build (Turbopack)
-npm run test:e2e    # Playwright headless Chromium workflows (mocked APIs)
+npm run lint        # ESLint checks across TypeScript/React files
+npm run typecheck   # Strict TypeScript compiler check (tsc --noEmit)
+npm test            # Vitest suite (25 files, 143 unit/integration tests)
+npm run build       # Production Next.js 16 Turbopack build (15 routes)
+npm run test:e2e    # Playwright Chromium end-to-end workflows (9 specs, mocked external APIs)
 npm run benchmark   # Benchmark engine verification tests
 ```
 
 ---
 
-## Measured Before vs. After Highlights
+## Observed Performance & Benchmarks
 
-Benchmarked on reference hardware (`win32`, Intel i3-1115G4 4 logical cores, `Node.js v24.18.0`; see [docs/PERFORMANCE_BASELINE.md](docs/PERFORMANCE_BASELINE.md)):
-- **Security Audit**: `11` vulnerabilities (2 critical) in Phase 0 $\rightarrow$ **`0` vulnerabilities** across all packages in Phase 8.
-- **Build Speed**: `--webpack` compile `15.0s` $\rightarrow$ Turbopack compile **`8.5s`** (**-43%**), with Web Workers verified end-to-end in Chromium Playwright tests.
-- **200×200 Grid DFS Memory/Speed**: `232,570` recorded steps (`8.635 ms`) $\rightarrow$ **`79,306` steps (`4.128 ms`)** (**-65.9% allocations**, `2.09×` faster).
-- **200×200 Optimal Grid Search (JPS vs A\*)**: A\* visited `11,113` cells (`6.176 ms`) vs JPS **`6` jump points (`0.832 ms`)** (**7.4× speedup**, exact same optimal cost `305.061`).
-- **70×70 RoadGraph (Weighted A\* $w=1.5$ vs A\*)**: A\* `4,831` nodes (`4.388 ms`) vs Weighted A\* **`140` nodes (`0.357 ms`, `0.329 ms` with `recordingLevel: 'none'`)** (**12.3× speedup** within `+0.01%` distance).
-
----
-
-## Known Limitations & Scope
-- **Priority C Routing (ALT Landmarks / Contraction Hierarchies)**: Deferred beyond Phase 8; current sub-5ms queries on regional road extracts (~5,000 nodes) do not yet require preprocessing tables in IndexedDB.
-- **Public OSM Rate Limits**: Live search and road extraction depend on public Nominatim and Overpass availability; offline **Bundled Extracts** and locally cached **IndexedDB** regions work without network access.
-- **Simulated Scenarios**: Dynamic congestion, lane closures, and delays in `/scenarios` and `/compare` are deterministic synthetic overlays (`isSimulated: true`) for algorithmic experimentation, never live traffic telemetry.
+Measured on reference hardware (`Windows`, `Node.js` runtime; see [docs/PERFORMANCE_BASELINE.md](docs/PERFORMANCE_BASELINE.md)):
+- **Security Audit**: Resolved `11` advisories down to **`0` vulnerabilities** across dependencies.
+- **Production Compilation (`next build` / Turbopack)**: Compiled in **`2.6s`** (down from `15.0s` Webpack baseline).
+- **200×200 Optimal Grid Search (JPS vs A\*)**: A\* visited `11,113` cells (`6.176 ms`) vs. Jump Point Search **`6` jump points (`0.832 ms`)** (**7.4× speedup**, identical optimal cost `305.061`).
+- **70×70 RoadGraph (Weighted A\* vs A\*)**: A\* explored `4,831` nodes (`4.388 ms`) vs. Weighted A\* **`140` nodes (`0.357 ms`; `0.329 ms` with `recordingLevel: 'none'`)**.
+- **200×200 Grid DFS Memory/Speed**: Reduced recorded steps from `232,570` (`8.635 ms`) to **`79,306` (`4.128 ms`)** (**-65.9% allocations**, `2.09×` faster).
 
 ---
 
-## How Street-Level Exploration Works
-- The main simulator (`/`) runs exclusively on OpenStreetMap vector road graphs (`road_network`), separate from the raster **Grid Laboratory** at `/sandbox`.
-- During playback, active open-set frontier roads are painted progressively along each street's polyline geometry with a glowing frontier trail and expanding junction pulses (`Exploration feed` surfaces live street names, OSM highway classes, and percentage of the graph covered).
-- **Full Network Sweep** (`full_bfs` / `full_dfs`) explores every reachable street outward from Start across the connected component, automatically switching huge graphs (`>25k` edges) to `compact` recording for responsive playback.
-
-## How the Custom-Box Workflow Works
-1. **Load road network**: Press **`B`** or click **Draw custom rectangle** to drag a bounding box (or click two opposite corners; press **`Esc`** to cancel), or click **Use map view (~1.2 km²)** / **Explore this box**. Loading progress reports stage transitions (`Querying Overpass…` → `Building graph…` → `Caching extract…` → `Ready`).
-2. **Run search (auto-run & snapping)**: If valid Start and Destination pins already sit inside the newly loaded box, exploration starts automatically. If placed pins fall outside the box, use the one-click **Snap endpoints into box** action (or press **`R`** to run and auto-fit the corridor). The last loaded box key is persisted locally so reopening `/` restores cached graphs without re-fetching Overpass.
-
-## Exploration Direction
-
-Pathfinder 2.0 supports three explicit exploration directions on `RoadGraph`:
-- **Forward (`Start → End`, default)**: Standard search outward along outgoing adjacency (`offsets`) from Start toward Destination.
-- **Reverse (`End → Start`)**: Originates at Destination and expands backwards along **incoming** edges (`revOffsets` / `revSources` / `revEdgeIds`, plus pedestrian contraflow where permitted), enforcing forward turn restrictions (`prohibitedTurns.get(prevEdge)?.has(currEdge)`) so one-way streets are never violated in reverse, and reconstructing routes strictly `Start → End`.
-- **Bidirectional (`Start ⇄ End`)**: Runs dual-origin search with distinct frontier colors (amber for forward `→`, magenta for reverse `←`, cyan meeting highlight) and strict optimality stopping conditions:
-  - **Dijkstra / BFS**: `min_g_forward + min_g_reverse >= best_path_cost`
-  - **A\***: `min(min_f_forward, min_f_reverse) >= best_path_cost`
-
-| Algorithm | Forward | Reverse | Bidirectional |
-|---|---|---|---|
-| **A\*** | Supported | Supported | Supported (Bi-A\*) |
-| **Dijkstra** | Supported | Supported | Supported (Bi-Dijkstra) |
-| **BFS** | Supported | Supported | Supported (Bi-BFS, unweighted) |
-| **Greedy Best-First / Weighted A\*** | Supported | Supported | Gated (unsupported bidirectionally) |
-| **DFS / Yen's K-SP / LPA\* / D\* Lite** | Supported | Supported | Gated (single-direction) |
-| **Full Network Sweep (`full_bfs` / `full_dfs`)** | Supported | Gated | Gated |
-
----
-
-## Exploration Modes (Mode A / Mode B / Mode C)
-
-- **Mode A — Efficient Search**: Halts immediately once the exact mathematical stopping condition holds (e.g., $\mu \le \text{top}_F + \text{top}_B$ for Bidirectional Dijkstra).
-- **Mode B — Deep Exploration (Default)**: Balances educational exploration, records candidate bridge routes (`candidateRoutes`) and frontier intersections (`meetingEvents`), proves optimality rigorously, and supports an optional post-optimality extended sweep (`0–50%`).
-- **Mode C — Full Network Exploration**: Traverses every reachable eligible street in the region under the active travel profile (`driving` / `cycling` / `walking`), displays reachable coverage %, and preserves/reveals the exact optimal Start→End route.
-
-## Playback & Architecture Notes
-
-- **Elapsed-Time Animation**: Playback uses foreground-only wall-clock progression (`src/lib/viz/playbackTiming.ts` + `useRoadPlayback.ts`) so `10s`, `30s`, `60s`, `120s`, Custom, and Auto (`8–15s`) modes finish reliably regardless of display refresh rate, pausing automatically when backgrounded (`visibilitychange`).
-- **5-Layer Vector Canvas**: `RoadExplorationCanvas.tsx` separates Static Base Roads (cached across pan/zoom/theme/profile), Incrementally Painted & Checkpointed Settled Edges, Active Frontier / Pulses, Candidate / Optimal / K-Shortest Alternative Routes, and Snapping / Meeting Markers.
-- **Overpass Resilience & Caching**: `/api/roads` checks normalized server LRU cache and IndexedDB covering regions prior to rate-limited upstream dispatch, enforces `Retry-After` circuit cooldowns, and surfaces clear retry countdowns and offline fallback options.
+## Known Limitations
+- **Priority C Speedups (ALT Landmarks / Contraction Hierarchies)**: Deferred until larger continent-scale graph extracts require client-side landmark preprocessing tables.
+- **External Public API Quotas**: Live uncached geocoding and vector queries rely on public Nominatim / Overpass rate limits; bundled extracts in `/datasets` and locally cached IndexedDB regions operate fully offline.
+- **Simulated Traffic Scenarios**: Delays and closures in `/scenarios` and `/compare` are deterministic synthetic overlays (`isSimulated: true`) for algorithmic evaluation rather than real-time GPS feeds.
 
 ---
 

@@ -17,6 +17,7 @@ import { GET as roadsGET } from '@/app/api/roads/route';
 import { resetOverpassServiceForTests } from '@/infrastructure/network/overpassService';
 import { overpassLoadBalancer } from '@/infrastructure/network/loadBalancer';
 import { roadsRateLimiter, upstreamRoadsRateLimiter } from '@/infrastructure/network/rateLimiter';
+import { useSimStore } from '@/store/useSimStore';
 
 function buildFixtureRoadGraph(ways: RoadWay[], restrictions: RawTurnRestriction[] = []) {
   return buildRoadGraph(ways, restrictions);
@@ -411,5 +412,25 @@ describe('Phase 6–8 Comprehensive Routing, Modes, Alternatives & Playback Test
     expect([502, 504]).toContain(resErr.status);
     const errJson = await resErr.json();
     expect(errJson.code).toBe('UPSTREAM_TIMEOUT');
+  });
+
+  it('supports Light, Dark, and System theme modes consistently in store state', () => {
+    const origMatchMedia = globalThis.window?.matchMedia;
+    const store = useSimStore.getState();
+    expect(store.themeMode).toBe('system');
+
+    store.setThemeMode('dark');
+    expect(useSimStore.getState().themeMode).toBe('dark');
+    expect(useSimStore.getState().darkMode).toBe(true);
+
+    store.setThemeMode('light');
+    expect(useSimStore.getState().themeMode).toBe('light');
+    expect(useSimStore.getState().darkMode).toBe(false);
+
+    store.setThemeMode('system');
+    expect(useSimStore.getState().themeMode).toBe('system');
+    if (origMatchMedia !== undefined && globalThis.window) {
+      globalThis.window.matchMedia = origMatchMedia;
+    }
   });
 });

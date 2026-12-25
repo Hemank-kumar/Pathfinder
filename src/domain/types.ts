@@ -12,6 +12,8 @@ export interface LatLng {
 
 export type TravelProfile = 'driving' | 'cycling' | 'walking';
 
+export type ThemeMode = 'light' | 'dark' | 'system';
+
 export type JobLifecycleState =
   | 'idle'
   | 'loading'

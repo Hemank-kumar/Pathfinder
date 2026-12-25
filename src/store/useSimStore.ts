@@ -11,6 +11,7 @@ import {
   RoadWay,
   RoutingObjective,
   SnapMetadata,
+  ThemeMode,
   TravelProfile,
 } from '@/domain/types';
 import { getEdgeHighwayType } from '@/lib/data/buildGraph';
@@ -286,7 +287,11 @@ interface SimState {
   toggleSidebar: () => void;
   mobileSheetOpen: boolean;
   setMobileSheetOpen: (open: boolean) => void;
+  themeMode: ThemeMode;
   darkMode: boolean;
+  setThemeMode: (mode: ThemeMode) => void;
+  initThemeFromStorage: () => void;
+  syncSystemTheme: () => void;
   setDarkMode: (dark: boolean) => void;
   toggleDarkMode: () => void;
   colorBlindPalette: boolean;
@@ -1883,33 +1888,68 @@ export const useSimStore = create<SimState>((set, get) => ({
   mobileSheetOpen: false,
   setMobileSheetOpen: (mobileSheetOpen) => set({ mobileSheetOpen }),
 
+  themeMode: 'system',
   darkMode: false,
-  setDarkMode: (darkMode) => {
+  setThemeMode: (themeMode) => {
+    const prefersDark =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const isDark = themeMode === 'dark' || (themeMode === 'system' && prefersDark);
     if (typeof document !== 'undefined') {
-      if (darkMode) {
-        document.documentElement.classList.add('dark');
-        localStorage.setItem('theme', 'dark');
-      } else {
-        document.documentElement.classList.remove('dark');
-        localStorage.setItem('theme', 'light');
+      document.documentElement.classList.toggle('dark', isDark);
+      document.documentElement.setAttribute('data-theme', themeMode);
+      try {
+        localStorage.setItem('theme', themeMode);
+      } catch {
+        // Ignore storage quota / private mode errors
       }
     }
-    set({ darkMode });
+    set({ themeMode, darkMode: isDark });
   },
-  toggleDarkMode: () =>
-    set((state) => {
-      const next = !state.darkMode;
-      if (typeof document !== 'undefined') {
-        if (next) {
-          document.documentElement.classList.add('dark');
-          localStorage.setItem('theme', 'dark');
-        } else {
-          document.documentElement.classList.remove('dark');
-          localStorage.setItem('theme', 'light');
-        }
-      }
-      return { darkMode: next };
-    }),
+  initThemeFromStorage: () => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    let stored: string | null = null;
+    try {
+      stored = localStorage.getItem('theme');
+    } catch {
+      stored = null;
+    }
+    const mode: ThemeMode =
+      stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'system';
+    const prefersDark =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const isDark = mode === 'dark' || (mode === 'system' && prefersDark);
+    document.documentElement.classList.toggle('dark', isDark);
+    document.documentElement.setAttribute('data-theme', mode);
+    const isCb = document.documentElement.getAttribute('data-palette') === 'cb';
+    set({ themeMode: mode, darkMode: isDark, colorBlindPalette: isCb });
+  },
+  syncSystemTheme: () => {
+    const state = get();
+    if (state.themeMode !== 'system') return;
+    const prefersDark =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches;
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('dark', prefersDark);
+      document.documentElement.setAttribute('data-theme', 'system');
+    }
+    if (state.darkMode !== prefersDark) {
+      set({ darkMode: prefersDark });
+    }
+  },
+  setDarkMode: (darkMode) => {
+    get().setThemeMode(darkMode ? 'dark' : 'light');
+  },
+  toggleDarkMode: () => {
+    const current = get().themeMode;
+    const next: ThemeMode =
+      current === 'light' ? 'dark' : current === 'dark' ? 'system' : 'light';
+    get().setThemeMode(next);
+  },
 
   colorBlindPalette: false,
   setColorBlindPalette: (colorBlindPalette) => {

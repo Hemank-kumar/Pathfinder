@@ -99,10 +99,13 @@ export function usePlaybackState() {
 export function usePreferencesState() {
   return useSimStore(
     useShallow((s) => ({
+      themeMode: s.themeMode,
       darkMode: s.darkMode,
       colorBlindPalette: s.colorBlindPalette,
       sidebarOpen: s.sidebarOpen,
       mobileSheetOpen: s.mobileSheetOpen,
+      setThemeMode: s.setThemeMode,
+      syncSystemTheme: s.syncSystemTheme,
       setDarkMode: s.setDarkMode,
       toggleDarkMode: s.toggleDarkMode,
       setColorBlindPalette: s.setColorBlindPalette,

@@ -2,6 +2,7 @@
 
 @layer base {
   :root {
+    color-scheme: light;
     /* Surfaces */
     --bg:            #fafafa;   /* page background */
     --surface:       #ffffff;   /* cards, panels, sidebar */
@@ -50,6 +51,7 @@
   }
 
   .dark {
+    color-scheme: dark;
     --bg:            #09090b;
     --surface:       #18181b;
     --surface-2:     #27272a;
