@@ -212,4 +212,133 @@ describe('Graph Pathfinding Algorithms', () => {
     expect(run.edgeIds.length).toBe(run.toNodes.length);
     expect(run.edgeIds.length).toBe(run.kinds.length);
   });
+
+  it('handles startNode === endNode with zero distance and empty pathEdges', () => {
+    const run = runGraphAStar(graph, startNode, startNode, 'shortest');
+    expect(run.found).toBe(true);
+    expect(run.pathNodes).toEqual(new Int32Array([startNode]));
+    expect(run.pathEdges.length).toBe(0);
+    expect(run.distanceMeters).toBe(0);
+  });
+
+  it('rejects negative or non-finite edge weights in Dijkstra and A*', () => {
+    const badGraph = buildRoadGraph([
+      {
+        id: 1,
+        type: 'residential',
+        points: [
+          [48.85, 2.35],
+          [48.86, 2.35],
+        ],
+      },
+    ]);
+    badGraph.lengths[0] = -10;
+
+    expect(() => runGraphDijkstra(badGraph, 0, 1, 'shortest')).toThrow(/Invalid edge length/);
+    expect(() => runGraphAStar(badGraph, 0, 1, 'shortest')).toThrow(/Invalid edge length/);
+
+    badGraph.lengths[0] = 100;
+    badGraph.speeds[0] = 0;
+    expect(() => runGraphDijkstra(badGraph, 0, 1, 'fastest')).toThrow(/Invalid edge speed/);
+    expect(() => runGraphAStar(badGraph, 0, 1, 'fastest')).toThrow(/Invalid edge speed/);
+  });
+
+  it('enforces travel profile access restrictions and walking contraflow', () => {
+    // Node 10 -(oneway residential)-> Node 11
+    // Node 10 -(footway)-> Node 11
+    const profileRoads: RoadWay[] = [
+      {
+        id: 1,
+        type: 'residential',
+        oneway: 'yes',
+        nodeIds: [10, 11],
+        points: [
+          [48.850, 2.350],
+          [48.850, 2.352],
+        ],
+      },
+      {
+        id: 2,
+        type: 'footway',
+        nodeIds: [10, 12],
+        points: [
+          [48.850, 2.350],
+          [48.852, 2.350],
+        ],
+      },
+    ];
+    const g = buildRoadGraph(profileRoads);
+    const n10 = Array.from(g.osmNodeIds).indexOf(10);
+    const n11 = Array.from(g.osmNodeIds).indexOf(11);
+    const n12 = Array.from(g.osmNodeIds).indexOf(12);
+
+    // Driving cannot enter footway, and cannot reverse oneway
+    expect(runGraphAStar(g, n10, n12, 'shortest', 'driving').found).toBe(false);
+    expect(runGraphAStar(g, n11, n10, 'shortest', 'driving').found).toBe(false);
+
+    // Walking can use footway and walk reverse along oneway residential street
+    expect(runGraphAStar(g, n10, n12, 'shortest', 'walking').found).toBe(true);
+    expect(runGraphAStar(g, n11, n10, 'shortest', 'walking').found).toBe(true);
+  });
+
+  it('enforces OSM turn restrictions in edge-based Dijkstra and A*', () => {
+    // A(1) -> B(2) -> D(4) directly via way 10 -> way 20 is prohibited (no_right_turn)
+    // Detour exists via A(1) -> B(2) -> C(3) -> D(4) via way 10 -> way 30 -> way 40
+    const roads: RoadWay[] = [
+      {
+        id: 10,
+        type: 'primary',
+        nodeIds: [1, 2],
+        points: [
+          [48.850, 2.350],
+          [48.851, 2.350],
+        ],
+      },
+      {
+        id: 20,
+        type: 'primary',
+        nodeIds: [2, 4],
+        points: [
+          [48.851, 2.350],
+          [48.851, 2.352],
+        ],
+      },
+      {
+        id: 30,
+        type: 'secondary',
+        nodeIds: [2, 3],
+        points: [
+          [48.851, 2.350],
+          [48.852, 2.350],
+        ],
+      },
+      {
+        id: 40,
+        type: 'secondary',
+        nodeIds: [3, 4],
+        points: [
+          [48.852, 2.350],
+          [48.851, 2.352],
+        ],
+      },
+    ];
+
+    const g = buildRoadGraph(roads, [
+      { id: 999, fromWayId: 10, viaNodeOsmId: 2, toWayId: 20, kind: 'no_right_turn' },
+    ]);
+
+    const n1 = Array.from(g.osmNodeIds).indexOf(1);
+    const n3 = Array.from(g.osmNodeIds).indexOf(3);
+    const n4 = Array.from(g.osmNodeIds).indexOf(4);
+
+    const dij = runGraphDijkstra(g, n1, n4, 'shortest', 'driving');
+    const ast = runGraphAStar(g, n1, n4, 'shortest', 'driving');
+
+    expect(dij.found).toBe(true);
+    expect(ast.found).toBe(true);
+    expect(ast.distanceMeters).toBeCloseTo(dij.distanceMeters, 3);
+    // Must take detour through node 3 instead of prohibited direct turn way 10 -> way 20
+    expect(Array.from(dij.pathNodes)).toContain(n3);
+    expect(Array.from(ast.pathNodes)).toContain(n3);
+  });
 });

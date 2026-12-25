@@ -8,8 +8,17 @@ import {
 } from './types';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import { getHeuristic } from '@/lib/utils/heuristics';
-
-const SQRT_2 = Math.SQRT2;
+import {
+  emptyGridResult,
+  getDiagonalPolicy,
+  getGridMovement,
+  isDiagonalBlocked,
+  isValidGridInput,
+  nowMs,
+  reconstructGridPath,
+  resolveCellWeight,
+  trivialGridResult,
+} from './gridShared';
 
 export const astar: Algorithm = (
   grid: GridData,
@@ -17,54 +26,37 @@ export const astar: Algorithm = (
   end: Point,
   options: AlgorithmOptions
 ): AlgorithmResult => {
-  const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const startTime = nowMs();
+  if (!isValidGridInput(grid, start, end)) {
+    return emptyGridResult(0);
+  }
+
   const { width, height, cells, weights } = grid;
   const size = width * height;
-
-  const steps: Step[] = [];
   const startIndex = start.y * width + start.x;
   const endIndex = end.y * width + end.x;
 
-  // Edge cases: out of bounds or wall
-  if (
-    start.x < 0 ||
-    start.x >= width ||
-    start.y < 0 ||
-    start.y >= height ||
-    end.x < 0 ||
-    end.x >= width ||
-    end.y < 0 ||
-    end.y >= height ||
-    cells[startIndex] === 1 ||
-    cells[endIndex] === 1
-  ) {
-    return {
-      steps: [],
-      path: [],
-      found: false,
-      visitedCount: 0,
-      pathLength: 0,
-      runtimeMs: 0,
-    };
-  }
-
-  // Edge case: start equals end
   if (startIndex === endIndex) {
-    const endPoint = { x: start.x, y: start.y };
-    steps.push({ type: 'visit', x: start.x, y: start.y });
-    steps.push({ type: 'path', x: start.x, y: start.y });
-    return {
-      steps,
-      path: [endPoint],
-      found: true,
-      visitedCount: 1,
-      pathLength: 0,
-      runtimeMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
-    };
+    return trivialGridResult(start, startTime);
   }
 
-  // Flat typed arrays
-  const gScores = new Float32Array(size);
+  // Scale heuristic by minimum positive terrain multiplier (< 1) to preserve admissibility.
+  let heuristicScale = 1.0;
+  if (weights) {
+    let minW = 1.0;
+    for (let i = 0; i < size; i++) {
+      const w = weights[i];
+      if (Number.isFinite(w) && w > 0 && w < minW) {
+        minW = w;
+      }
+    }
+    heuristicScale = minW;
+  }
+
+  const steps: Step[] = [];
+  const recordFull = (options.recordingLevel ?? 'full') === 'full';
+  const recordVisits = (options.recordingLevel ?? 'full') !== 'none';
+  const gScores = new Float64Array(size);
   gScores.fill(Infinity);
   gScores[startIndex] = 0;
 
@@ -72,25 +64,20 @@ export const astar: Algorithm = (
   parents.fill(-1);
 
   const closed = new Uint8Array(size);
-
   const heuristicFn = getHeuristic(options.heuristic, options.allowDiagonal);
-  const startH = heuristicFn(start, end);
+  const startH = heuristicFn(start, end) * heuristicScale;
 
-  const pq = new PriorityQueue<number>();
-  // Tie-breaking by lower h: priority = (g + h) + h * 0.0001
-  pq.push(startIndex, startH + startH * 0.0001);
-  steps.push({ type: 'frontier', x: start.x, y: start.y });
+  // Lexicographic comparison: f-score, then h-score, then deterministic node index
+  const pq = new PriorityQueue<number>((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (a.tieBreak !== b.tieBreak) return a.tieBreak - b.tieBreak;
+    return a.item - b.item;
+  });
+  pq.push(startIndex, startH, startH);
+  if (recordFull) steps.push({ type: 'frontier', x: start.x, y: start.y });
 
-  const allowDiagonal = options.allowDiagonal;
-  const dx = allowDiagonal
-    ? [0, 1, 0, -1, 1, 1, -1, -1]
-    : [0, 1, 0, -1];
-  const dy = allowDiagonal
-    ? [-1, 0, 1, 0, -1, 1, 1, -1]
-    : [-1, 0, 1, 0];
-  const moveCosts = allowDiagonal
-    ? [1, 1, 1, 1, SQRT_2, SQRT_2, SQRT_2, SQRT_2]
-    : [1, 1, 1, 1];
+  const { dx, dy, moveCosts } = getGridMovement(options.allowDiagonal);
+  const diagonalPolicy = getDiagonalPolicy(options);
 
   let found = false;
   let visitedCount = 0;
@@ -103,8 +90,7 @@ export const astar: Algorithm = (
 
     const currX = currentIdx % width;
     const currY = Math.floor(currentIdx / width);
-
-    steps.push({ type: 'visit', x: currX, y: currY });
+    if (recordVisits) steps.push({ type: 'visit', x: currX, y: currY });
 
     if (currentIdx === endIndex) {
       found = true;
@@ -122,55 +108,36 @@ export const astar: Algorithm = (
       const nextIdx = nextY * width + nextX;
       if (cells[nextIdx] === 1 || closed[nextIdx] === 1) continue;
 
-      // Disallow diagonal squeeze if both adjacent orthogonal cells are walls
-      if (dx[i] !== 0 && dy[i] !== 0) {
-        if (cells[currY * width + nextX] === 1 && cells[nextY * width + currX] === 1) {
-          continue;
-        }
+      if (
+        dx[i] !== 0 &&
+        dy[i] !== 0 &&
+        isDiagonalBlocked(cells, width, currX, currY, nextX, nextY, diagonalPolicy)
+      ) {
+        continue;
       }
 
-      const weightMultiplier = weights ? weights[nextIdx] : 1.0;
-      const stepCost = moveCosts[i] * (weightMultiplier > 0 ? weightMultiplier : 1.0);
-      const tentativeG = currentG + stepCost;
+      const weightMultiplier = resolveCellWeight(weights, nextIdx);
+      if (weightMultiplier === null) continue;
 
+      const tentativeG = currentG + moveCosts[i] * weightMultiplier;
       if (tentativeG < gScores[nextIdx]) {
         const isNewFrontier = gScores[nextIdx] === Infinity;
         gScores[nextIdx] = tentativeG;
         parents[nextIdx] = currentIdx;
 
-        const h = heuristicFn({ x: nextX, y: nextY }, end);
+        const h = heuristicFn({ x: nextX, y: nextY }, end) * heuristicScale;
         const f = tentativeG + h;
-        // Tie-break favoring lower h
-        pq.push(nextIdx, f + h * 0.0001);
+        pq.push(nextIdx, f, h);
 
-        if (isNewFrontier) {
+        if (isNewFrontier && recordFull) {
           steps.push({ type: 'frontier', x: nextX, y: nextY });
         }
       }
     }
   }
 
-  const path: Point[] = [];
-  let pathLength = 0;
-
-  if (found) {
-    let curr = endIndex;
-    while (curr !== -1) {
-      path.push({
-        x: curr % width,
-        y: Math.floor(curr / width),
-      });
-      curr = parents[curr];
-    }
-    path.reverse();
-    pathLength = gScores[endIndex];
-
-    for (const pt of path) {
-      steps.push({ type: 'path', x: pt.x, y: pt.y });
-    }
-  }
-
-  const runtimeMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime;
+  const path = found ? reconstructGridPath(parents, endIndex, width, steps, recordVisits) : [];
+  const pathLength = found ? gScores[endIndex] : 0;
 
   return {
     steps,
@@ -178,6 +145,6 @@ export const astar: Algorithm = (
     found,
     visitedCount,
     pathLength,
-    runtimeMs,
+    runtimeMs: nowMs() - startTime,
   };
 };

@@ -2,9 +2,9 @@ import type { Metadata } from 'next';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'City Pathfinding Simulator',
+  title: 'Pathfinder 2.0 — Intelligent Routing & Algorithm Simulation Platform',
   description:
-    'Visualize pathfinding algorithms on real city maps. Interactive, step-by-step exploration and side-by-side comparison.',
+    'Interactive geospatial routing, algorithm visualization, simulation, and benchmarking platform on real road networks and grids.',
 };
 
 export default function RootLayout({

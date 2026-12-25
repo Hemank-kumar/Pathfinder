@@ -159,6 +159,24 @@ describe('Pathfinding Algorithms Engine', () => {
     expect(resOob.found).toBe(false);
   });
 
+  it('rejects fractional and non-finite endpoints', () => {
+    const grid = createTestGrid(4, 4);
+    const options = { allowDiagonal: false };
+
+    expect(astar(grid, { x: 0.5, y: 0 }, { x: 3, y: 3 }, options).found).toBe(false);
+    expect(astar(grid, { x: Number.NaN, y: 0 }, { x: 3, y: 3 }, options).found).toBe(false);
+  });
+
+  it('does not silently treat invalid weighted cells as normal-cost terrain', () => {
+    const weights = new Array(9).fill(1);
+    weights[1] = Number.NaN;
+    const grid = createTestGrid(3, 3, [], weights);
+    const result = astar(grid, { x: 0, y: 0 }, { x: 2, y: 0 }, { allowDiagonal: false });
+
+    expect(result.found).toBe(true);
+    expect(result.path).not.toContainEqual({ x: 1, y: 0 });
+  });
+
   it('Greedy Best-First and DFS find a path on open grid', () => {
     const grid = createTestGrid(15, 15);
     const options = { allowDiagonal: true };
@@ -185,5 +203,78 @@ describe('Pathfinding Algorithms Engine', () => {
     // Diagonal: 10 * √2 ≈ 14.14
     expect(resDiagonal.pathLength).toBeCloseTo(10 * Math.SQRT2, 3);
     expect(resDiagonal.pathLength).toBeLessThan(resOrthogonal.pathLength);
+  });
+
+  it('rejects invalid weights and non-integer endpoints across dijkstra, bfs, dfs, and greedy', () => {
+    const weights = new Array(9).fill(1);
+    weights[1] = -5;
+    weights[4] = Number.NaN;
+    const grid = createTestGrid(3, 3, [], weights);
+
+    for (const fn of [astar, dijkstra]) {
+      const res = fn(grid, { x: 0, y: 0 }, { x: 2, y: 0 }, { allowDiagonal: false });
+      expect(res.found).toBe(true);
+      expect(res.path).not.toContainEqual({ x: 1, y: 0 });
+      expect(res.path).not.toContainEqual({ x: 1, y: 1 });
+    }
+
+    for (const fn of [astar, dijkstra, bfs, dfs, greedy]) {
+      expect(fn(grid, { x: 0.5, y: 0 }, { x: 2, y: 2 }, { allowDiagonal: false }).found).toBe(false);
+      expect(fn({ width: 0, height: 3, cells: new Uint8Array(9) }, { x: 0, y: 0 }, { x: 1, y: 1 }, { allowDiagonal: false }).found).toBe(false);
+    }
+  });
+
+  it('enforces strict no_corner_cutting diagonal policy when requested', () => {
+    // 0 1 0
+    // 0 0 0
+    // 0 0 0
+    const grid = createTestGrid(3, 3, [{ x: 1, y: 0 }]);
+
+    const squeezeRes = astar(grid, { x: 0, y: 0 }, { x: 2, y: 1 }, {
+      allowDiagonal: true,
+      heuristic: 'octile',
+      diagonalPolicy: 'allow_single_corner',
+    });
+    expect(squeezeRes.found).toBe(true);
+    // Allows diagonal (0,0) -> (1,1) past single orthogonal wall at (1,0)
+    expect(squeezeRes.path[1]).toEqual({ x: 1, y: 1 });
+
+    const strictRes = astar(grid, { x: 0, y: 0 }, { x: 2, y: 1 }, {
+      allowDiagonal: true,
+      heuristic: 'octile',
+      diagonalPolicy: 'no_corner_cutting',
+    });
+    expect(strictRes.found).toBe(true);
+    // Cannot cut diagonally past wall at (1,0); must go (0,0) -> (0,1) -> (1,1) -> (2,1)
+    expect(strictRes.path[1]).toEqual({ x: 0, y: 1 });
+    expect(strictRes.pathLength).toBeCloseTo(3, 4);
+  });
+
+  it('preserves A* optimality when grid weights contain sub-unit values (< 1.0)', () => {
+    // Row 0 has normal weight 1; Row 2 has fast highway weight 0.25
+    const width = 6;
+    const height = 4;
+    const weights = new Array(width * height).fill(1.0);
+    for (let x = 0; x < width; x++) {
+      weights[2 * width + x] = 0.25;
+    }
+    const grid = createTestGrid(width, height, [], weights);
+    const s = { x: 0, y: 0 };
+    const e = { x: 5, y: 0 };
+
+    const resDij = dijkstra(grid, s, e, { allowDiagonal: false });
+    const resAst = astar(grid, s, e, { allowDiagonal: false, heuristic: 'manhattan' });
+
+    expect(resDij.found).toBe(true);
+    expect(resAst.found).toBe(true);
+    expect(resAst.pathLength).toBeCloseTo(resDij.pathLength, 5);
+  });
+
+  it('keeps DFS step count bounded without duplicate stack frontier bloat', () => {
+    const grid = createTestGrid(50, 50);
+    const res = dfs(grid, { x: 0, y: 0 }, { x: 49, y: 49 }, { allowDiagonal: true });
+    expect(res.found).toBe(true);
+    // At most 1 frontier + 1 visit + 1 path per cell => <= 3 * 2500
+    expect(res.steps.length).toBeLessThanOrEqual(3 * 50 * 50);
   });
 });

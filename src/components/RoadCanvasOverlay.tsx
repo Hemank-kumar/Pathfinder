@@ -4,7 +4,7 @@ import React, { useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { useMap } from 'react-leaflet';
 import L from 'leaflet';
-import { useSimStore } from '@/store/useSimStore';
+import { useSimStore, SimulationResult } from '@/store/useSimStore';
 import { getCanvasThemeColors } from '@/lib/utils/theme';
 import { drawMatrixFinalPath } from '@/lib/viz/drawFinalPath';
 import { drawNodeMarker } from '@/lib/viz/explorationRenderer';
@@ -12,9 +12,15 @@ import { drawNodeMarker } from '@/lib/viz/explorationRenderer';
 export function RoadCanvasOverlay() {
   const map = useMap();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const lastStepPaintedRef = useRef<number>(0);
+  const lastSimResultRef = useRef<SimulationResult | null>(null);
+  const lastThemeKeyRef = useRef<string>('');
+
   const revealTimerRef = useRef<NodeJS.Timeout | null>(null);
   const revealAnimRef = useRef<number | null>(null);
   const isRevealingRef = useRef<boolean>(false);
+  const revealedForResultRef = useRef<SimulationResult | null>(null);
 
   const gridData = useSimStore((s) => s.gridData);
   const bounds = useSimStore((s) => s.bounds);
@@ -25,6 +31,7 @@ export function RoadCanvasOverlay() {
   const setCurrentStep = useSimStore((s) => s.setCurrentStep);
   const simulationResult = useSimStore((s) => s.simulationResult);
   const darkMode = useSimStore((s) => s.darkMode);
+  const colorBlindPalette = useSimStore((s) => s.colorBlindPalette);
   const startPoint = useSimStore((s) => s.startPoint);
   const endPoint = useSimStore((s) => s.endPoint);
   const finalPath = useSimStore((s) => s.finalPath);
@@ -32,45 +39,55 @@ export function RoadCanvasOverlay() {
   const finalPathProgress = useSimStore((s) => s.finalPathProgress);
   const setElapsedTimeMs = useSimStore((s) => s.setElapsedTimeMs);
 
-  // Synchronize canvas size and position with Leaflet overlay pane
-  const updateCanvasPosition = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !bounds || !gridData) return;
+  // Maintain offscreen 1px-per-cell exploration buffer so per-frame painting is O(deltaSteps)
+  const syncOffscreenBuffer = useCallback(
+    (stepsToRender: number) => {
+      if (!gridData) return null;
+      const { width: gw, height: gh } = gridData;
 
-    const northWest = map.latLngToLayerPoint(L.latLng(bounds.north, bounds.west));
-    const southEast = map.latLngToLayerPoint(L.latLng(bounds.south, bounds.east));
+      if (!offscreenRef.current) {
+        offscreenRef.current = document.createElement('canvas');
+      }
+      const offscreen = offscreenRef.current;
+      const colors = getCanvasThemeColors();
+      const themeKey = `${colors.frontier}|${colors.visited}|${darkMode}|${colorBlindPalette}|${gw}x${gh}`;
 
-    const width = Math.round(southEast.x - northWest.x);
-    const height = Math.round(southEast.y - northWest.y);
-    const dpr = window.devicePixelRatio || 1;
+      const needsReset =
+        offscreen.width !== gw ||
+        offscreen.height !== gh ||
+        lastSimResultRef.current !== simulationResult ||
+        lastThemeKeyRef.current !== themeKey ||
+        stepsToRender < lastStepPaintedRef.current;
 
-    L.DomUtil.setPosition(canvas, northWest);
-    canvas.style.width = `${Math.max(1, width)}px`;
-    canvas.style.height = `${Math.max(1, height)}px`;
-    canvas.width = Math.round(Math.max(1, width) * dpr);
-    canvas.height = Math.round(Math.max(1, height) * dpr);
-  }, [map, bounds, gridData]);
+      const offCtx = offscreen.getContext('2d');
+      if (!offCtx) return null;
 
-  // Hook Leaflet events
-  useEffect(() => {
-    map.on('move', updateCanvasPosition);
-    map.on('zoom', updateCanvasPosition);
-    map.on('viewreset', updateCanvasPosition);
-    map.on('resize', updateCanvasPosition);
-    updateCanvasPosition();
+      if (needsReset) {
+        offscreen.width = gw;
+        offscreen.height = gh;
+        offCtx.clearRect(0, 0, gw, gh);
+        lastStepPaintedRef.current = 0;
+        lastSimResultRef.current = simulationResult;
+        lastThemeKeyRef.current = themeKey;
+      }
 
-    return () => {
-      map.off('move', updateCanvasPosition);
-      map.off('zoom', updateCanvasPosition);
-      map.off('viewreset', updateCanvasPosition);
-      map.off('resize', updateCanvasPosition);
-    };
-  }, [map, updateCanvasPosition]);
+      if (simulationResult && stepsToRender > lastStepPaintedRef.current) {
+        const startIdx = lastStepPaintedRef.current;
+        const endIdx = Math.min(stepsToRender, simulationResult.steps.length);
 
-  // Immediate sync when grid data or bounds load
-  useEffect(() => {
-    updateCanvasPosition();
-  }, [gridData, bounds, updateCanvasPosition]);
+        for (let i = startIdx; i < endIdx; i++) {
+          const step = simulationResult.steps[i];
+          if (step.type === 'path') continue;
+          offCtx.fillStyle = step.type === 'frontier' ? colors.frontier : colors.visited;
+          offCtx.fillRect(step.x, step.y, 1, 1);
+        }
+        lastStepPaintedRef.current = endIdx;
+      }
+
+      return offscreen;
+    },
+    [gridData, simulationResult, darkMode, colorBlindPalette]
+  );
 
   // Main canvas render function
   const renderCanvas = useCallback(
@@ -104,17 +121,15 @@ export function RoadCanvasOverlay() {
         }
       }
 
-      // 2. Draw explored cells (visited & frontier) up to currentStep
+      // 2. Blit incrementally updated offscreen exploration buffer
       if (simulationResult && currentStep > 0) {
         const stepsToRender = Math.min(currentStep, simulationResult.steps.length);
-
-        for (let i = 0; i < stepsToRender; i++) {
-          const step = simulationResult.steps[i];
-          // Skip path steps if present in steps array, path is drawn in dedicated layer
-          if (step.type === 'path') continue;
-
-          ctx.fillStyle = step.type === 'frontier' ? colors.frontier : colors.visited;
-          ctx.fillRect(step.x * cellW, step.y * cellH, Math.ceil(cellW), Math.ceil(cellH));
+        const offscreen = syncOffscreenBuffer(stepsToRender);
+        if (offscreen) {
+          ctx.save();
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(offscreen, 0, 0, cw, ch);
+          ctx.restore();
         }
 
         // Active head traveler
@@ -132,7 +147,7 @@ export function RoadCanvasOverlay() {
         }
       }
 
-      // 3. Draw Persistent Final Path Layer (Part A) ON TOP of explored cells
+      // 3. Draw Persistent Final Path Layer ON TOP of explored cells
       const activeProgress =
         explicitProgress !== undefined
           ? explicitProgress
@@ -178,13 +193,80 @@ export function RoadCanvasOverlay() {
         );
       }
     },
-    [gridData, simulationResult, currentStep, darkMode, status, finalPath, showFinalPath, finalPathProgress, startPoint, endPoint]
+    [
+      gridData,
+      simulationResult,
+      currentStep,
+      darkMode,
+      status,
+      finalPath,
+      showFinalPath,
+      finalPathProgress,
+      startPoint,
+      endPoint,
+      syncOffscreenBuffer,
+    ]
   );
+
+  // Synchronize canvas size and position with Leaflet overlay pane
+  const updateCanvasPosition = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !bounds || !gridData) return;
+
+    const northWest = map.latLngToLayerPoint(L.latLng(bounds.north, bounds.west));
+    const southEast = map.latLngToLayerPoint(L.latLng(bounds.south, bounds.east));
+
+    const width = Math.round(southEast.x - northWest.x);
+    const height = Math.round(southEast.y - northWest.y);
+    const dpr = window.devicePixelRatio || 1;
+
+    L.DomUtil.setPosition(canvas, northWest);
+    canvas.style.width = `${Math.max(1, width)}px`;
+    canvas.style.height = `${Math.max(1, height)}px`;
+    canvas.width = Math.round(Math.max(1, width) * dpr);
+    canvas.height = Math.round(Math.max(1, height) * dpr);
+
+    renderCanvas();
+  }, [map, bounds, gridData, renderCanvas]);
+
+  // Hook Leaflet events
+  useEffect(() => {
+    map.on('move', updateCanvasPosition);
+    map.on('zoom', updateCanvasPosition);
+    map.on('viewreset', updateCanvasPosition);
+    map.on('resize', updateCanvasPosition);
+    updateCanvasPosition();
+
+    return () => {
+      map.off('move', updateCanvasPosition);
+      map.off('zoom', updateCanvasPosition);
+      map.off('viewreset', updateCanvasPosition);
+      map.off('resize', updateCanvasPosition);
+    };
+  }, [map, updateCanvasPosition]);
 
   // Redraw when state changes
   useEffect(() => {
     renderCanvas();
   }, [renderCanvas]);
+
+  // Reset reveal tracking when simulationResult changes & cleanup offscreen buffer on unmount
+  useEffect(() => {
+    if (revealedForResultRef.current !== simulationResult) {
+      revealedForResultRef.current = null;
+      isRevealingRef.current = false;
+    }
+  }, [simulationResult]);
+
+  useEffect(() => {
+    return () => {
+      if (offscreenRef.current) {
+        offscreenRef.current.width = 0;
+        offscreenRef.current.height = 0;
+        offscreenRef.current = null;
+      }
+    };
+  }, []);
 
   // Exploration playback loop
   useEffect(() => {
@@ -199,12 +281,12 @@ export function RoadCanvasOverlay() {
       lastTs = now;
 
       const cur = useSimStore.getState().currentStep;
-      // Total exploration steps (excluding final path points)
       const total = simulationResult.steps.length;
 
       if (cur >= total) {
-        // Exploration completed, status transitions to completed
-        setStatus('completed');
+        if (simulationResult.path.length === 0) {
+          setStatus('completed');
+        }
         return;
       }
 
@@ -228,16 +310,18 @@ export function RoadCanvasOverlay() {
       currentStep >= simulationResult.steps.length;
 
     if (!isDone) return;
-    if (finalPathProgress >= 1.0 || isRevealingRef.current) return;
+    if (finalPathProgress >= 1.0 || isRevealingRef.current || revealedForResultRef.current === simulationResult) {
+      return;
+    }
 
     isRevealingRef.current = true;
+    revealedForResultRef.current = simulationResult;
     if (revealTimerRef.current) clearTimeout(revealTimerRef.current);
     if (revealAnimRef.current) cancelAnimationFrame(revealAnimRef.current);
 
-    // 200 ms pause after exploration finishes
     revealTimerRef.current = setTimeout(() => {
       let startTs: number | null = null;
-      const duration = 1200; // 1.2 seconds animation
+      const duration = 1200;
 
       const step = (ts: number) => {
         if (!startTs) startTs = ts;
@@ -264,7 +348,7 @@ export function RoadCanvasOverlay() {
       if (revealAnimRef.current) cancelAnimationFrame(revealAnimRef.current);
       isRevealingRef.current = false;
     };
-  }, [currentStep, simulationResult, renderCanvas]); // NOTE: finalPathProgress is intentionally excluded to prevent self-cancellation
+  }, [currentStep, simulationResult, renderCanvas, finalPathProgress]);
 
   if (!gridData || !bounds) return null;
 

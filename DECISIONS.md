@@ -16,6 +16,9 @@ This document tracks all key technical, architectural, and design decisions made
 8. [ADR-008: Admissible Heuristic Selection & Tie-Breaking for A* Search](#adr-008-admissible-heuristic-selection--tie-breaking-for-a-search)
 9. [ADR-009: Octile Distance Formulation for 8-Directional Diagonal Grids](#adr-009-octile-distance-formulation-for-8-directional-diagonal-grids)
 10. [ADR-010: Zero-Mandatory-Key Strategy with OpenStreetMap & Extensible Env Architecture](#adr-010-zero-mandatory-key-strategy-with-openstreetmap--extensible-env-architecture)
+11. [ADR-014: Phase 1 Correctness, Nominatim Explicit Search, and Overpass JSON Policy](#adr-014-phase-1-correctness-nominatim-explicit-search-and-overpass-json-policy)
+12. [ADR-015: Multi-Component Reverse-CSR Graph, Travel Profiles, and Edge-Based Turn Routing](#adr-015-multi-component-reverse-csr-graph-travel-profiles-and-edge-based-turn-routing)
+13. [ADR-016: Web Worker Offloading, Checkpointed Replay, and Versioned IndexedDB Cache](#adr-016-web-worker-offloading-checkpointed-replay-and-versioned-indexeddb-cache)
 
 ---
 
@@ -153,6 +156,114 @@ This document tracks all key technical, architectural, and design decisions made
   - High performance with zero garbage collection pressure during live animations.
   - Distinct algorithm exploration patterns (omnidirectional Dijkstra wave, destination-directed A*, narrow Greedy, wandering DFS).
   - Accurate distance and travel time calculation based on OSM highway speed tags and Haversine metric lengths.
+
+---
+
+### ADR-014: Phase 1 Correctness, Nominatim Explicit Search, and Overpass JSON Policy
+- **Status:** Accepted
+- **Context:** Audit revealed unsafe epsilon perturbation in grid A*, `Float32Array` precision limits, invalid weight coercion in Dijkstra, duplicate DFS stack/parent mutations, 60 Hz full-canvas redraw/listener churn in `RoadExplorationCanvas` and `RoadCanvasOverlay`, live keystroke autocomplete against public Nominatim, OSM 0.6 editing API usage for bulk road reads, and missing stale-response protection in `useSimStore`.
+- **Decision:**
+  1. Use exact lexicographic `(f, h, nodeId)` comparison in A* and `(g, nodeId)` in Dijkstra with `Float64Array` cumulative costs, strict input/weight validation, and explicit `diagonalPolicy`.
+  2. Fix incremental Canvas rendering using ref-backed cursors and a `gw × gh` offscreen buffer, plus synchronized dual-map viewports.
+  3. Switch `SearchBar` to explicit submit search for public Nominatim compliance, serialize upstream geocode calls through a promise queue, and migrate `/api/roads` to configurable Overpass `[out:json]` with bounded LRU caches and request deduplication.
+  4. Protect `fetchRoadsForBounds` with monotonic sequence IDs and `AbortController`.
+- **Consequences:**
+  - Eliminates per-frame listener thrashing and $O(\text{steps})$ grid redraws.
+  - Deterministic optimality across grid and graph algorithms and policy-compliant OSM usage.
+
+---
+
+### ADR-015: Multi-Component Reverse-CSR Graph, Travel Profiles, and Edge-Based Turn Routing
+- **Status:** Accepted
+- **Context:** Discarding non-LCC components hid valid disconnected road networks, discarding OSM IDs prevented turn-restriction resolution and inspection, and a single driving-only forward CSR could not model walking contraflow or turn prohibitions.
+- **Decision:**
+  1. Preserve all connected components with `componentIds`/`componentSizes` and original `osmNodeIds` in `RoadGraph`.
+  2. Add reverse CSR adjacency (`revOffsets`, `revSources`, `revEdgeIds`) alongside forward CSR, enabling `walking` contraflow without duplicating one-way forward edges and preparing bidirectional algorithms.
+  3. Store per-edge `edgeHighwayCodes`, access/geometry bitflags (`edgeFlags`), and resolved OSM turn restrictions (`prohibitedTurns`). When turn restrictions exist for non-walking profiles, run edge-state Dijkstra/A* indexed by `edgeId`.
+- **Consequences:**
+  - Preserves $O(1)$ disconnected-component reachability checks and accurate travel-profile routing.
+  - Avoids allocating node-pair string keys during turn-aware search.
+
+---
+
+### ADR-016: Web Worker Offloading, Checkpointed Replay, and Versioned IndexedDB Cache
+- **Status:** Accepted
+- **Context:** Main-thread graph construction and pathfinding risked UI freezes on dense regions, backward timeline scrubbing required full event replay from index 0, and repeated region visits required re-fetching OSM data.
+- **Decision:**
+  1. Offload network building and routing to `src/workers/compute.worker.ts` using transferable typed arrays, worker-side graph retention, and immediate `worker.terminate()` + respawn recovery on cancellation.
+  2. Add `RecordingLevel` (`none | compact | full`), screen-space edge bounding-box viewport culling, and periodic offscreen canvas snapshots in `ReplayCheckpointManager`.
+  3. Add two-tier LRU + IndexedDB `DatasetCacheManager` with versioned keys and bundled offline datasets managed via `/datasets`.
+- **Consequences:**
+  - Keeps UI responsive during heavy computation and supports offline usage.
+  - Enables zero-allocation benchmark execution via `recordingLevel: 'none'`.
+
+---
+
+### ADR-017: Priority A/B Advanced Algorithms and Immutable Scenario Overlay Engine
+- **Status:** Accepted
+- **Context:** Phase 4 required bidirectional search, bounded suboptimal Weighted A*, loopless $K$-shortest alternative routing, 8-directional grid pruning (JPS), incremental dynamic replanners (LPA* and D* Lite), and a dynamic traffic/closure scenario engine without mutating cached `RoadGraph` typed arrays or fabricating real-time traffic claims.
+- **Decision:**
+  1. Implement `BidirectionalBFS` and `BidirectionalDijkstra` on grids and `RoadGraph` (using reverse CSR `revOffsets`/`revSources`/`revEdgeIds` + walking contraflow handling and strict stopping condition $\text{top}_F + \text{top}_B \ge \mu$).
+  2. Restrict `Jump Point Search` strictly to uniform-cost 8-directional unweighted grids (supporting both `allow_single_corner` and `no_corner_cutting`) and reject invalid 4-dir/weighted inputs loudly rather than silently misbehaving.
+  3. Implement `GraphLPAStarSolver` and `GraphDStarLiteSolver` with an indexed `KeyedMinHeap` supporting incremental `applyEdgeUpdates` against dynamic cost deltas without rebuilding from scratch, alongside `GraphYensKShortest` for $K$ loopless paths.
+  4. Defer Priority C (ALT / Contraction Hierarchies) until Phase 5 benchmarking identifies whether preprocessed speedups are warranted for our dataset sizes.
+  5. Model traffic congestion, road closures, construction zones, and scheduled timeline events inside immutable `ScenarioOverlay` objects flagged `isSimulated: true` (`src/domain/scenario/scenarioEngine.ts`) rather than mutating `RoadGraph`.
+- **Consequences:**
+  - Cached base `RoadGraph` instances remain strictly immutable across scenario experiments.
+  - All simulated delays and closures are explicitly flagged `isSimulated: true` and verified against full Dijkstra recomputation via LPA* and D* Lite.
+
+---
+
+### ADR-018: Phase 5 Fairness-Checked Comparison and Off-Thread Worker Benchmarking
+- **Status:** Accepted
+- **Context:** Side-by-side comparisons can mislead users when unweighted algorithms (BFS/DFS) are compared with weighted algorithms, or when animation frame speed is conflated with algorithmic execution time. Benchmarking on dense road graphs also blocks the UI thread if run synchronously in React.
+- **Decision:**
+  1. Enforce automated `validateComparisonFairness` checks in `src/domain/comparison/comparisonEngine.ts` that detect weighted vs unweighted and non-optimal mixes and display explicit objective-mismatch explanations in `/compare`.
+  2. Always separate pure computation runtime (`performance.now()` in `runtimeMs`) from visual replay (`playbackIndices` / `eventsPerFrame`) in `/compare`.
+  3. Execute multi-pair, multi-repetition, warm-up-calibrated benchmarks inside `src/workers/compute.worker.ts` (`RUN_BENCHMARK`) defaulting to `recordingLevel: 'none'`, while computing median/p95/min/max statistics and exposing real `performance.memory` only where provided by the browser.
+- **Consequences:**
+  - Benchmarks stay responsive with immediate worker-termination cancellation and reproducible seeded pair selection.
+  - CSV and JSON exports capture full environment and experiment metadata without fabricated metrics.
+
+---
+
+### ADR-019: Phase 6 Educational Instrumentation Isolation & Schema-Validated Imports
+- **Status:** Accepted
+- **Context:** Educational inspection requires snapshots of every heap item, parent pointer, and pseudocode line on every step, which would degrade production pathfinding memory and speed if embedded in `src/lib/algorithms/*`. Additionally, user-supplied Grid Lab and Scenario JSON imports introduce malformed-input and resource-exhaustion risks.
+- **Decision:**
+  1. Keep high-performance solvers untouched and implement step-by-step trace capture cleanly in a dedicated `src/domain/learn/educationalEngine.ts` capped at bounded interactive grid sizes (`maxFrames = 600`).
+  2. Enforce strict runtime validation (`parseAndValidateGridLabJSON` and `parseAndValidateScenarioJSON`) with size limits (`<= 2 MB`), bounded grid dimensions (`5..80`), valid cell/edge ranges, and positive finite weights/multipliers.
+- **Consequences:**
+  - Zero performance impact on simulator and benchmark hot paths.
+  - Safe client-side import/export across `/sandbox` and `/scenarios`.
+
+---
+
+### ADR-020: Phase 7 Bounded Geospatial Matrices & Exact vs Heuristic TSP Guarantees
+- **Status:** Accepted
+- **Context:** OD matrices ($O(N)$ full-graph Dijkstra passes) and bitmask DP for Travelling Salesman ($O(N^2 2^N)$) grow super-linearly and would freeze the browser or exhaust memory if unconstrained or run synchronously on the main thread.
+- **Decision:**
+  1. Enforce explicit input caps in `src/domain/analysis/geospatialAnalysis.ts` (`MAX_WAYPOINTS = 12`, `MAX_MATRIX_NODES = 16`, `MAX_EXACT_TSP_STOPS = 10`, `MAX_HEURISTIC_TSP_STOPS = 16`).
+  2. Always surface whether a delivery route was solved by **Exact Held-Karp Bitmask DP** (`isExact: true`) or **Heuristic Nearest-Neighbor + 2-Opt** (`isExact: false`).
+  3. Execute all Phase 7 analysis workloads inside `compute.worker.ts` (`RUN_ANALYSIS`) with transferable typed arrays where applicable.
+- **Consequences:**
+  - Exact optimality is preserved for small delivery tours without blocking UI responsiveness, while larger tours use bounded $O(N^2)$ local search transparently.
+
+---
+
+### ADR-021: Turbopack Production Build Default & Dependency Remediation
+- **Status:** Accepted
+- **Context:** The original codebase forced `--webpack` in `package.json` (`next dev --webpack`, `next build --webpack`), and `npm audit` flagged 11 dependency advisories (2 critical in `cross-spawn` and `vite`, 9 moderate across ESLint/minimatch/semver/Next.js 16.4.1).
+- **Decision:**
+  1. Remediate all non-breaking advisories (`npm audit fix`) and upgrade `next`/`eslint-config-next` to `16.5.3` (`0 vulnerabilities`).
+  2. Test `next build` (Turbopack default) end-to-end with real Chromium Playwright tests verifying module Web Workers (`compute.worker.ts`) and all 14 static/API routes.
+  3. Switch `"dev"` and `"build"` in `package.json` to Turbopack default (`next dev` / `next build`), keeping `"build:webpack"` available as a fallback, and gate CI on ESLint, TypeScript, Vitest, Production Build, and Playwright E2E tests (`.github/workflows/ci.yml`).
+- **Consequences:**
+  - Zero known npm dependency vulnerabilities and ~43% faster production compilation (`8.5s` vs `15.0s` baseline).
+  - Continuous verification covers both pure algorithm invariants and headless browser Web Worker execution without hitting external rate-limited OSM servers.
+
+
+
 
 
 

@@ -1,3 +1,12 @@
+import { RecordingLevel, TravelProfile } from '@/domain/types';
+
+export interface AlternativeRoute {
+  pathNodes: Int32Array;
+  pathEdges: Int32Array;
+  distanceMeters: number;
+  travelTimeSeconds: number;
+}
+
 export interface GraphRun {
   // parallel typed arrays, same length = number of events
   edgeIds: Int32Array;       // which edge was explored
@@ -7,6 +16,7 @@ export interface GraphRun {
   // final result
   pathNodes: Int32Array;     // ordered node ids of the final route (empty if none)
   pathEdges: Int32Array;     // ordered edge ids of the final route
+  alternativePaths?: AlternativeRoute[];
   found: boolean;
   visitedNodeCount: number;
   exploredEdgeCount: number;
@@ -14,20 +24,39 @@ export interface GraphRun {
   travelTimeSeconds: number;
   runtimeMs: number;
   mode: 'shortest' | 'fastest';
+  profile?: TravelProfile;
+  recordingLevel?: RecordingLevel;
+  truncatedEvents?: boolean;
 }
 
 export type GraphCostMode = 'shortest' | 'fastest';
 
+const MAX_COMPACT_EVENTS = 150_000;
+const MAX_FULL_EVENTS = 1_000_000;
+
 export class EventCollector {
   private capacity: number;
+  private readonly level: RecordingLevel;
+  private readonly maxEvents: number;
   public count: number = 0;
+  public truncated: boolean = false;
   public edgeIds: Int32Array;
   public fromNodes: Int32Array;
   public toNodes: Int32Array;
   public kinds: Uint8Array;
 
-  constructor(initialCapacity: number = 1024) {
-    this.capacity = Math.max(1024, initialCapacity);
+  constructor(
+    initialCapacity: number = 1024,
+    level: RecordingLevel = 'full'
+  ) {
+    this.level = level;
+    this.maxEvents =
+      level === 'none'
+        ? 0
+        : level === 'compact'
+        ? MAX_COMPACT_EVENTS
+        : MAX_FULL_EVENTS;
+    this.capacity = level === 'none' ? 0 : Math.max(1024, Math.min(initialCapacity, this.maxEvents));
     this.edgeIds = new Int32Array(this.capacity);
     this.fromNodes = new Int32Array(this.capacity);
     this.toNodes = new Int32Array(this.capacity);
@@ -35,6 +64,15 @@ export class EventCollector {
   }
 
   public record(edgeId: number, fromNode: number, toNode: number, kind: number): void {
+    if (this.level === 'none') return;
+    // In compact mode, record only settled edges (kind === 0) to halve event volume
+    if (this.level === 'compact' && kind !== 0) return;
+
+    if (this.count >= this.maxEvents) {
+      this.truncated = true;
+      return;
+    }
+
     if (this.count >= this.capacity) {
       this.grow();
     }
@@ -46,7 +84,10 @@ export class EventCollector {
   }
 
   private grow(): void {
-    this.capacity *= 2;
+    const nextCap = Math.min(this.maxEvents, Math.max(1024, this.capacity * 2));
+    if (nextCap <= this.capacity) return;
+    this.capacity = nextCap;
+
     const newEdgeIds = new Int32Array(this.capacity);
     newEdgeIds.set(this.edgeIds);
     this.edgeIds = newEdgeIds;
@@ -69,12 +110,27 @@ export class EventCollector {
     fromNodes: Int32Array;
     toNodes: Int32Array;
     kinds: Uint8Array;
+    recordingLevel: RecordingLevel;
+    truncatedEvents: boolean;
   } {
+    if (this.level === 'none') {
+      return {
+        edgeIds: new Int32Array(0),
+        fromNodes: new Int32Array(0),
+        toNodes: new Int32Array(0),
+        kinds: new Uint8Array(0),
+        recordingLevel: this.level,
+        truncatedEvents: false,
+      };
+    }
+
     return {
       edgeIds: this.edgeIds.slice(0, this.count),
       fromNodes: this.fromNodes.slice(0, this.count),
       toNodes: this.toNodes.slice(0, this.count),
       kinds: this.kinds.slice(0, this.count),
+      recordingLevel: this.level,
+      truncatedEvents: this.truncated,
     };
   }
 }

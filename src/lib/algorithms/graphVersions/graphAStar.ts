@@ -1,30 +1,220 @@
-import { RoadGraph } from '@/lib/data/buildGraph';
+import { RecordingLevel, TravelProfile } from '@/domain/types';
+import {
+  RoadGraph,
+  areNodesReachableUndirected,
+  getEdgeSpeedForProfile,
+  getProfileMaxSpeedMs,
+  isEdgeAllowedForProfile,
+} from '@/lib/data/buildGraph';
 import { haversineDistanceMeters } from '@/lib/data/geo';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import { EventCollector, GraphCostMode, GraphRun } from './types';
+import {
+  createEmptyGraphRun,
+  createTrivialGraphRun,
+  finalizeGraphRun,
+  getNeighborEdgesForProfile,
+  isValidGraphQuery,
+  nowMs,
+  resolveEdgeCost,
+} from './graphShared';
+
+function runTurnAwareAStar(
+  graph: RoadGraph,
+  startNode: number,
+  endNode: number,
+  mode: GraphCostMode,
+  profile: TravelProfile,
+  computeHeuristic: (nodeId: number) => number,
+  startTime: number,
+  recordingLevel: RecordingLevel
+): GraphRun {
+  const collector = new EventCollector(
+    Math.min(100000, Math.max(1024, graph.edgeCount * 2)),
+    recordingLevel
+  );
+  const gEdge = new Float64Array(graph.edgeCount).fill(Infinity);
+  const parentEdgeState = new Int32Array(graph.edgeCount).fill(-1);
+  const closedEdge = new Uint8Array(graph.edgeCount);
+  const visitedNodes = new Uint8Array(graph.nodeCount);
+  const exploredEdges = new Uint8Array(graph.edgeCount);
+
+  const pq = new PriorityQueue<number>((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (a.tieBreak !== b.tieBreak) return a.tieBreak - b.tieBreak;
+    return a.item - b.item;
+  });
+
+  let visitedNodeCount = 1;
+  visitedNodes[startNode] = 1;
+  let exploredEdgeCount = 0;
+
+  // Seed outgoing edges from startNode
+  const hasFlags = graph.edgeFlags && graph.edgeFlags.length === graph.edgeCount;
+  for (let i = graph.offsets[startNode]; i < graph.offsets[startNode + 1]; i++) {
+    const e = graph.edgeIds[i];
+    if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[e], profile)) continue;
+    const v = graph.targets[i];
+    const spd =
+      graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
+        ? getEdgeSpeedForProfile(graph, e, profile)
+        : graph.speeds[i];
+    const cost = resolveEdgeCost(graph.lengths[i], spd, mode);
+    if (cost < gEdge[e]) {
+      gEdge[e] = cost;
+      const h = computeHeuristic(v);
+      pq.push(e, cost + h, h);
+      collector.record(e, startNode, v, 1);
+      if (exploredEdges[e] === 0) {
+        exploredEdges[e] = 1;
+        exploredEdgeCount++;
+      }
+    }
+  }
+
+  let goalEdge = -1;
+
+  while (!pq.isEmpty()) {
+    const e = pq.pop();
+    if (e === undefined) break;
+    if (closedEdge[e]) continue;
+    closedEdge[e] = 1;
+
+    const u = graph.edgeTo[e];
+    const fromU = graph.edgeFrom[e];
+    if (visitedNodes[u] === 0) {
+      visitedNodes[u] = 1;
+      visitedNodeCount++;
+    }
+    collector.record(e, fromU, u, 0);
+
+    if (u === endNode) {
+      goalEdge = e;
+      break;
+    }
+
+    const prohibitedFromE = graph.prohibitedTurns.get(e);
+    for (let i = graph.offsets[u]; i < graph.offsets[u + 1]; i++) {
+      const nextEdge = graph.edgeIds[i];
+      if (closedEdge[nextEdge]) continue;
+      if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[nextEdge], profile)) continue;
+      if (prohibitedFromE && prohibitedFromE.has(nextEdge)) continue;
+
+      const v = graph.targets[i];
+      const spd =
+        graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
+          ? getEdgeSpeedForProfile(graph, nextEdge, profile)
+          : graph.speeds[i];
+      const cost = resolveEdgeCost(graph.lengths[i], spd, mode);
+      const tentativeG = gEdge[e] + cost;
+
+      if (tentativeG < gEdge[nextEdge]) {
+        gEdge[nextEdge] = tentativeG;
+        parentEdgeState[nextEdge] = e;
+        const h = computeHeuristic(v);
+        pq.push(nextEdge, tentativeG + h, h);
+        collector.record(nextEdge, u, v, 1);
+        if (exploredEdges[nextEdge] === 0) {
+          exploredEdges[nextEdge] = 1;
+          exploredEdgeCount++;
+        }
+      }
+    }
+  }
+
+  const finishedEvents = collector.finish();
+  if (goalEdge === -1) {
+    return {
+      ...finishedEvents,
+      pathNodes: new Int32Array(0),
+      pathEdges: new Int32Array(0),
+      found: false,
+      visitedNodeCount,
+      exploredEdgeCount,
+      distanceMeters: 0,
+      travelTimeSeconds: 0,
+      runtimeMs: nowMs() - startTime,
+      mode,
+      profile,
+    };
+  }
+
+  const edges: number[] = [];
+  const nodes: number[] = [endNode];
+  let distanceMeters = 0;
+  let travelTimeSeconds = 0;
+
+  let currEdge = goalEdge;
+  while (currEdge !== -1) {
+    edges.push(currEdge);
+    nodes.push(graph.edgeFrom[currEdge]);
+    const len = graph.edgeLengths[currEdge];
+    const spd =
+      graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
+        ? getEdgeSpeedForProfile(graph, currEdge, profile)
+        : graph.edgeSpeeds[currEdge];
+    distanceMeters += len;
+    travelTimeSeconds += len / Math.max(0.1, spd);
+    currEdge = parentEdgeState[currEdge];
+  }
+
+  edges.reverse();
+  nodes.reverse();
+
+  return {
+    ...finishedEvents,
+    pathNodes: new Int32Array(nodes),
+    pathEdges: new Int32Array(edges),
+    found: true,
+    visitedNodeCount,
+    exploredEdgeCount,
+    distanceMeters,
+    travelTimeSeconds,
+    runtimeMs: nowMs() - startTime,
+    mode,
+    profile,
+  };
+}
 
 export function runGraphAStar(
   graph: RoadGraph,
   startNode: number,
   endNode: number,
-  mode: GraphCostMode = 'shortest'
+  mode: GraphCostMode = 'shortest',
+  profile: TravelProfile = 'driving',
+  recordingLevel: RecordingLevel = 'full'
 ): GraphRun {
-  const startTime = performance.now();
+  const startTime = nowMs();
+
+  if (!isValidGraphQuery(graph, startNode, endNode)) {
+    return createEmptyGraphRun(mode, nowMs() - startTime, profile);
+  }
+
+  if (startNode === endNode) {
+    return createTrivialGraphRun(startNode, mode, startTime, profile);
+  }
 
   if (
-    startNode < 0 ||
-    startNode >= graph.nodeCount ||
-    endNode < 0 ||
-    endNode >= graph.nodeCount
+    graph.componentIds &&
+    graph.componentIds.length === graph.nodeCount &&
+    !areNodesReachableUndirected(graph, startNode, endNode)
   ) {
-    return createEmptyRun(mode, performance.now() - startTime);
+    return createEmptyGraphRun(mode, nowMs() - startTime, profile);
   }
 
   const endLat = graph.nodeLats[endNode];
   const endLng = graph.nodeLngs[endNode];
-  const maxSpeed = Math.max(0.1, graph.maxSpeed);
 
-  // Admissible heuristic function
+  let maxSpeed = getProfileMaxSpeedMs(graph, profile);
+  if (mode === 'fastest' && profile === 'driving') {
+    for (let i = 0; i < graph.speeds.length; i++) {
+      const s = graph.speeds[i];
+      if (Number.isFinite(s) && s > maxSpeed) {
+        maxSpeed = s;
+      }
+    }
+  }
+
   const computeHeuristic = (nodeId: number): number => {
     const lat = graph.nodeLats[nodeId];
     const lng = graph.nodeLngs[nodeId];
@@ -32,18 +222,45 @@ export function runGraphAStar(
     return mode === 'shortest' ? dist : dist / maxSpeed;
   };
 
-  const collector = new EventCollector(Math.min(100000, graph.edgeCount * 2));
+  if (
+    profile !== 'walking' &&
+    graph.prohibitedTurns &&
+    graph.prohibitedTurns.size > 0
+  ) {
+    return runTurnAwareAStar(
+      graph,
+      startNode,
+      endNode,
+      mode,
+      profile,
+      computeHeuristic,
+      startTime,
+      recordingLevel
+    );
+  }
+
+  const collector = new EventCollector(
+    Math.min(100000, Math.max(1024, graph.edgeCount * 2)),
+    recordingLevel
+  );
   const gScore = new Float64Array(graph.nodeCount).fill(Infinity);
   const parentNode = new Int32Array(graph.nodeCount).fill(-1);
   const parentEdge = new Int32Array(graph.nodeCount).fill(-1);
   const visited = new Uint8Array(graph.nodeCount);
-  const exploredEdges = new Set<number>();
+  const exploredEdges = new Uint8Array(graph.edgeCount);
 
-  const pq = new PriorityQueue<number>();
+  const pq = new PriorityQueue<number>((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (a.tieBreak !== b.tieBreak) return a.tieBreak - b.tieBreak;
+    return a.item - b.item;
+  });
+
+  const startH = computeHeuristic(startNode);
   gScore[startNode] = 0;
-  pq.push(startNode, computeHeuristic(startNode));
+  pq.push(startNode, startH, startH);
 
   let visitedNodeCount = 0;
+  let exploredEdgeCount = 0;
   let found = false;
 
   while (!pq.isEmpty()) {
@@ -54,105 +271,49 @@ export function runGraphAStar(
     visited[u] = 1;
     visitedNodeCount++;
 
-    // Settle edge if arrived via a parent edge
     if (parentEdge[u] !== -1) {
       collector.record(parentEdge[u], parentNode[u], u, 0 /* settled */);
     }
 
-    // Stop immediately once destination is popped
     if (u === endNode) {
       found = true;
       break;
     }
 
-    const startEdgeIdx = graph.offsets[u];
-    const endEdgeIdx = graph.offsets[u + 1];
+    getNeighborEdgesForProfile(graph, u, profile, (v, edgeId, length, speed) => {
+      if (visited[v]) return;
 
-    for (let i = startEdgeIdx; i < endEdgeIdx; i++) {
-      const v = graph.targets[i];
-      if (visited[v]) continue;
-
-      const edgeId = graph.edgeIds[i];
-      const length = graph.lengths[i];
-      const speed = graph.speeds[i];
-
-      const cost = mode === 'shortest' ? length : length / Math.max(0.1, speed);
+      const cost = resolveEdgeCost(length, speed, mode);
       const tentativeG = gScore[u] + cost;
 
       if (tentativeG < gScore[v]) {
         gScore[v] = tentativeG;
         parentNode[v] = u;
         parentEdge[v] = edgeId;
-        const fScore = tentativeG + computeHeuristic(v);
-        pq.push(v, fScore);
+        const h = computeHeuristic(v);
+        pq.push(v, tentativeG + h, h);
 
         collector.record(edgeId, u, v, 1 /* frontier */);
-        exploredEdges.add(edgeId);
+        if (exploredEdges[edgeId] === 0) {
+          exploredEdges[edgeId] = 1;
+          exploredEdgeCount++;
+        }
       }
-    }
+    });
   }
 
-  // Path reconstruction
-  let pathNodes: Int32Array = new Int32Array(0);
-  let pathEdges: Int32Array = new Int32Array(0);
-  let distanceMeters = 0;
-  let travelTimeSeconds = 0;
-
-  if (found || startNode === endNode) {
-    const nodes: number[] = [];
-    const edges: number[] = [];
-
-    let curr = endNode;
-    while (curr !== startNode && curr !== -1) {
-      nodes.push(curr);
-      const e = parentEdge[curr];
-      if (e !== -1) {
-        edges.push(e);
-        distanceMeters += graph.edgeLengths[e];
-        travelTimeSeconds += graph.edgeLengths[e] / Math.max(0.1, graph.edgeSpeeds[e]);
-      }
-      curr = parentNode[curr];
-    }
-    nodes.push(startNode);
-
-    nodes.reverse();
-    edges.reverse();
-
-    pathNodes = new Int32Array(nodes);
-    pathEdges = new Int32Array(edges);
-  }
-
-  const finishedEvents = collector.finish();
-  const runtimeMs = performance.now() - startTime;
-
-  return {
-    ...finishedEvents,
-    pathNodes,
-    pathEdges,
+  return finalizeGraphRun(
+    collector,
+    graph,
+    startNode,
+    endNode,
     found,
+    parentNode,
+    parentEdge,
     visitedNodeCount,
-    exploredEdgeCount: exploredEdges.size,
-    distanceMeters,
-    travelTimeSeconds,
-    runtimeMs,
+    exploredEdgeCount,
     mode,
-  };
-}
-
-function createEmptyRun(mode: GraphCostMode, runtimeMs: number): GraphRun {
-  return {
-    edgeIds: new Int32Array(0),
-    fromNodes: new Int32Array(0),
-    toNodes: new Int32Array(0),
-    kinds: new Uint8Array(0),
-    pathNodes: new Int32Array(0),
-    pathEdges: new Int32Array(0),
-    found: false,
-    visitedNodeCount: 0,
-    exploredEdgeCount: 0,
-    distanceMeters: 0,
-    travelTimeSeconds: 0,
-    runtimeMs,
-    mode,
-  };
+    startTime,
+    profile
+  );
 }

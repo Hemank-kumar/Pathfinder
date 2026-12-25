@@ -1,5 +1,5 @@
 import { Point } from '@/lib/algorithms/types';
-import { LatLng } from '@/store/useSimStore';
+import { LatLng } from '@/domain/types';
 import { GridMatrixData, latLngToGrid, gridToLatLng } from './rasterize';
 
 export interface SnappedWaypoint {
@@ -20,7 +20,6 @@ export function snapToNearestRoad(
   const { width, height, matrix, bounds } = grid;
   const initial = latLngToGrid(coord.lat, coord.lng, bounds, width, height);
 
-  // If already directly on a road cell
   const initialIdx = initial.y * width + initial.x;
   if (matrix[initialIdx] === 0) {
     const snappedCoord = gridToLatLng(initial.x, initial.y, bounds, width, height);
@@ -31,14 +30,12 @@ export function snapToNearestRoad(
     };
   }
 
-  // Radial search outward in concentric squares
   let bestDist = Infinity;
   let bestPt: Point | null = null;
 
   for (let r = 1; r <= maxSearchRadius; r++) {
     for (let dy = -r; dy <= r; dy++) {
       for (let dx = -r; dx <= r; dx++) {
-        // Only check boundary of the square ring
         if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
 
         const nx = initial.x + dx;

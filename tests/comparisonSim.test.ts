@@ -1,8 +1,7 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useSimStore } from '@/store/useSimStore';
 import { RoadWay } from '@/lib/data/rasterize';
 import { buildRoadGraph } from '@/lib/data/buildGraph';
-import { runGraphAlgorithm } from '@/lib/algorithms/graphVersions';
 
 describe('Comparison Mode & Simultaneous Run Independence', () => {
   // Create a realistic sample road network with diverging branches
@@ -64,8 +63,6 @@ describe('Comparison Mode & Simultaneous Run Independence', () => {
   });
 
   it('initializes independent state for primary and compare algorithms in comparison mode', () => {
-    const store = useSimStore.getState();
-
     // Set up graph and comparison mode
     useSimStore.setState({
       roadGraph: graph,
@@ -206,5 +203,56 @@ describe('Comparison Mode & Simultaneous Run Independence', () => {
     expect(state.comparePathRevealProgress).toBe(1.0);
     expect(state.playbackIndex).toBe(state.graphRun!.edgeIds.length);
     expect(state.comparePlaybackIndex).toBe(state.compareRun!.edgeIds.length);
+  });
+
+  it('ignores stale fetchRoadsForBounds responses when a newer request finishes first', async () => {
+    const boundsOld = { south: 48.85, west: 2.34, north: 48.86, east: 2.35 };
+    const boundsNew = { south: 48.87, west: 2.36, north: 48.88, east: 2.37 };
+
+    const makeMockRoads = (latBase: number, lngBase: number) => [
+      {
+        id: 1,
+        type: 'residential',
+        points: [
+          [latBase, lngBase],
+          [latBase + 0.002, lngBase + 0.002],
+        ],
+      },
+    ];
+
+    let resolveFirst!: (val: unknown) => void;
+    const firstPromise = new Promise((res) => {
+      resolveFirst = res;
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(() => firstPromise)
+      .mockImplementationOnce(async () => ({
+        ok: true,
+        json: async () => ({ success: true, roads: makeMockRoads(48.871, 2.361) }),
+      }));
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const p1 = useSimStore.getState().fetchRoadsForBounds(boundsOld);
+      const p2 = useSimStore.getState().fetchRoadsForBounds(boundsNew);
+
+      expect(await p2).toBe(true);
+
+      // Now resolve the stale first request
+      resolveFirst({
+        ok: true,
+        json: async () => ({ success: true, roads: makeMockRoads(48.851, 2.341) }),
+      });
+      expect(await p1).toBe(false);
+
+      const finalState = useSimStore.getState();
+      expect(finalState.bounds).toEqual(boundsNew);
+      expect(finalState.roadGraph?.bounds.south).toBeCloseTo(48.871, 3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

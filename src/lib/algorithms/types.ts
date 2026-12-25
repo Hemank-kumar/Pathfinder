@@ -1,3 +1,5 @@
+import { RecordingLevel } from '@/domain/types';
+
 export type Point = { x: number; y: number };
 
 // 0 = walkable, 1 = wall. Optional weights later (cost per cell).
@@ -16,9 +18,14 @@ export interface Step {
   y: number;
 }
 
+export type DiagonalPolicy = 'allow_single_corner' | 'no_corner_cutting';
+
 export interface AlgorithmOptions {
   allowDiagonal: boolean;
   heuristic?: 'manhattan' | 'euclidean' | 'octile';
+  diagonalPolicy?: DiagonalPolicy;
+  recordingLevel?: RecordingLevel;
+  heuristicWeight?: number; // for Weighted A* (w >= 1.0)
 }
 
 export interface AlgorithmResult {
@@ -37,4 +44,14 @@ export type Algorithm = (
   options: AlgorithmOptions
 ) => AlgorithmResult;
 
-export type AlgorithmId = 'dijkstra' | 'astar' | 'bfs' | 'dfs' | 'greedy';
+export type AlgorithmId =
+  | 'dijkstra'
+  | 'astar'
+  | 'bfs'
+  | 'dfs'
+  | 'greedy'
+  | 'bidirectional_astar'
+  | 'bidirectional_bfs'
+  | 'bidirectional_dijkstra'
+  | 'weighted_astar'
+  | 'jps';

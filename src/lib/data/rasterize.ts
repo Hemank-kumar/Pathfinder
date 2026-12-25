@@ -1,16 +1,8 @@
-import { MapBounds } from '@/store/useSimStore';
+import { MapBounds, RoadWay } from '@/domain/types';
 import { bresenhamLine } from '@/lib/utils/bresenham';
 import { computeBBoxDimensionsMeters } from './geo';
 
-export interface RoadWay {
-  id: number;
-  type: string;
-  points: [number, number][]; // [lat, lng]
-  nodeIds?: number[];
-  oneway?: string;
-  maxspeed?: number;
-  junction?: string;
-}
+export type { RoadWay };
 
 export interface GridMatrixData {
   width: number;
@@ -35,7 +27,6 @@ export function latLngToGrid(
   height: number
 ): { x: number; y: number } {
   const normX = (lng - bounds.west) / (bounds.east - bounds.west);
-  // Grid row 0 is top (North), row (height - 1) is bottom (South)
   const normY = (bounds.north - lat) / (bounds.north - bounds.south);
 
   const x = Math.max(0, Math.min(width - 1, Math.round(normX * (width - 1))));
@@ -65,7 +56,7 @@ export function gridToLatLng(
 
 /**
  * Rasterizes road polylines onto an aspect-ratio-corrected 2D grid matrix.
- * Walkable roads = 0, walls/buildings = 1.
+ * Walkable roads = 0, walls/buildings = 1. Preserves all connected components.
  */
 export function rasterizeRoadsToGrid(
   roads: RoadWay[],
@@ -75,7 +66,6 @@ export function rasterizeRoadsToGrid(
 ): GridMatrixData {
   const { widthMeters, heightMeters } = computeBBoxDimensionsMeters(bounds);
 
-  // Compute aspect ratio so cells remain square in metric space
   const aspectRatio = widthMeters / Math.max(1, heightMeters);
 
   let width: number;
@@ -91,7 +81,6 @@ export function rasterizeRoadsToGrid(
 
   const cellSizeMeters = (widthMeters / width + heightMeters / height) / 2;
 
-  // Initialize matrix filled with walls (1 = wall, 0 = road)
   const totalCells = width * height;
   const matrix = new Uint8Array(totalCells);
   matrix.fill(1);
@@ -102,14 +91,12 @@ export function rasterizeRoadsToGrid(
         const nx = gx + dx;
         const ny = gy + dy;
         if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-          const idx = ny * width + nx;
-          matrix[idx] = 0; // Walkable road
+          matrix[ny * width + nx] = 0;
         }
       }
     }
   };
 
-  // Rasterize each road line segment using Bresenham's algorithm
   for (const road of roads) {
     if (!road.points || road.points.length < 2) continue;
 
@@ -126,74 +113,60 @@ export function rasterizeRoadsToGrid(
     }
   }
 
-  // Connected component labeling (8-connected) to isolate the Largest Connected Component (LCC)
+  // Connected component labeling (8-connected) preserving all valid road components
   const labels = new Int32Array(totalCells);
   let nextLabel = 1;
   const componentSizes = new Map<number, number>();
+  let totalWalkableCount = 0;
 
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const idx = y * width + x;
-      if (matrix[idx] === 0 && labels[idx] === 0) {
-        const currentLabel = nextLabel++;
-        let size = 0;
-        const queue: number[] = [idx];
-        labels[idx] = currentLabel;
+      if (matrix[idx] === 0) {
+        totalWalkableCount++;
+        if (labels[idx] === 0) {
+          const currentLabel = nextLabel++;
+          let size = 0;
+          const queue: number[] = [idx];
+          labels[idx] = currentLabel;
 
-        let head = 0;
-        while (head < queue.length) {
-          const curr = queue[head++];
-          size++;
-          const cx = curr % width;
-          const cy = Math.floor(curr / width);
+          let head = 0;
+          while (head < queue.length) {
+            const curr = queue[head++];
+            size++;
+            const cx = curr % width;
+            const cy = Math.floor(curr / width);
 
-          for (let dy = -1; dy <= 1; dy++) {
-            for (let dx = -1; dx <= 1; dx++) {
-              if (dx === 0 && dy === 0) continue;
-              const nx = cx + dx;
-              const ny = cy + dy;
-              if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-                const nIdx = ny * width + nx;
-                if (matrix[nIdx] === 0 && labels[nIdx] === 0) {
-                  labels[nIdx] = currentLabel;
-                  queue.push(nIdx);
+            for (let dy = -1; dy <= 1; dy++) {
+              for (let dx = -1; dx <= 1; dx++) {
+                if (dx === 0 && dy === 0) continue;
+                const nx = cx + dx;
+                const ny = cy + dy;
+                if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+                  const nIdx = ny * width + nx;
+                  if (matrix[nIdx] === 0 && labels[nIdx] === 0) {
+                    labels[nIdx] = currentLabel;
+                    queue.push(nIdx);
+                  }
                 }
               }
             }
           }
+          componentSizes.set(currentLabel, size);
         }
-        componentSizes.set(currentLabel, size);
       }
     }
   }
 
-  // Find the largest connected component
-  let maxComponentId = 0;
   let maxComponentSize = 0;
-  for (const [id, size] of componentSizes.entries()) {
+  for (const size of componentSizes.values()) {
     if (size > maxComponentSize) {
       maxComponentSize = size;
-      maxComponentId = id;
-    }
-  }
-
-  // Filter out any disconnected components so start and end can always reach each other
-  let lccWalkableCount = 0;
-  if (maxComponentId > 0) {
-    for (let idx = 0; idx < totalCells; idx++) {
-      if (matrix[idx] === 0) {
-        if (labels[idx] === maxComponentId) {
-          lccWalkableCount++;
-        } else {
-          // Mark isolated disconnected components as wall
-          matrix[idx] = 1;
-        }
-      }
     }
   }
 
   const componentCount = componentSizes.size;
-  const walkablePercentage = (lccWalkableCount / totalCells) * 100;
+  const walkablePercentage = (totalWalkableCount / totalCells) * 100;
 
   return {
     width,
@@ -201,7 +174,7 @@ export function rasterizeRoadsToGrid(
     matrix,
     bounds,
     cellSizeMeters,
-    roadCellCount: lccWalkableCount,
+    roadCellCount: totalWalkableCount,
     componentCount,
     lccSize: maxComponentSize,
     walkablePercentage,

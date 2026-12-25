@@ -1,32 +1,59 @@
-import { RoadGraph } from '@/lib/data/buildGraph';
+import { RecordingLevel, TravelProfile } from '@/domain/types';
+import { RoadGraph, areNodesReachableUndirected } from '@/lib/data/buildGraph';
 import { EventCollector, GraphCostMode, GraphRun } from './types';
+import {
+  createEmptyGraphRun,
+  createTrivialGraphRun,
+  finalizeGraphRun,
+  getNeighborEdgesForProfile,
+  isValidGraphQuery,
+  nowMs,
+} from './graphShared';
 
+/**
+ * Unweighted Depth-First Search (educational traversal only; non-optimal).
+ */
 export function runGraphDFS(
   graph: RoadGraph,
   startNode: number,
   endNode: number,
-  mode: GraphCostMode = 'shortest'
+  mode: GraphCostMode = 'shortest',
+  profile: TravelProfile = 'driving',
+  recordingLevel: RecordingLevel = 'full'
 ): GraphRun {
-  const startTime = performance.now();
+  const startTime = nowMs();
 
-  if (
-    startNode < 0 ||
-    startNode >= graph.nodeCount ||
-    endNode < 0 ||
-    endNode >= graph.nodeCount
-  ) {
-    return createEmptyRun(mode, performance.now() - startTime);
+  if (!isValidGraphQuery(graph, startNode, endNode)) {
+    return createEmptyGraphRun(mode, nowMs() - startTime, profile);
   }
 
-  const collector = new EventCollector(Math.min(100000, graph.edgeCount * 2));
+  if (startNode === endNode) {
+    return createTrivialGraphRun(startNode, mode, startTime, profile);
+  }
+
+  if (
+    graph.componentIds &&
+    graph.componentIds.length === graph.nodeCount &&
+    !areNodesReachableUndirected(graph, startNode, endNode)
+  ) {
+    return createEmptyGraphRun(mode, nowMs() - startTime, profile);
+  }
+
+  const collector = new EventCollector(
+    Math.min(100000, Math.max(1024, graph.edgeCount * 2)),
+    recordingLevel
+  );
   const parentNode = new Int32Array(graph.nodeCount).fill(-1);
   const parentEdge = new Int32Array(graph.nodeCount).fill(-1);
   const visited = new Uint8Array(graph.nodeCount);
-  const exploredEdges = new Set<number>();
+  const discovered = new Uint8Array(graph.nodeCount);
+  const exploredEdges = new Uint8Array(graph.edgeCount);
 
   const stack: number[] = [startNode];
+  discovered[startNode] = 1;
 
   let visitedNodeCount = 0;
+  let exploredEdgeCount = 0;
   let found = false;
 
   while (stack.length > 0) {
@@ -45,88 +72,34 @@ export function runGraphDFS(
       break;
     }
 
-    const startEdgeIdx = graph.offsets[u];
-    const endEdgeIdx = graph.offsets[u + 1];
+    getNeighborEdgesForProfile(graph, u, profile, (v, edgeId) => {
+      if (visited[v] || discovered[v]) return;
 
-    // Push neighbors in order
-    for (let i = startEdgeIdx; i < endEdgeIdx; i++) {
-      const v = graph.targets[i];
-      if (visited[v]) continue;
-
-      const edgeId = graph.edgeIds[i];
-      // Only set parent if not yet discovered
-      if (parentNode[v] === -1) {
-        parentNode[v] = u;
-        parentEdge[v] = edgeId;
-      }
+      discovered[v] = 1;
+      parentNode[v] = u;
+      parentEdge[v] = edgeId;
       stack.push(v);
 
       collector.record(edgeId, u, v, 1 /* frontier */);
-      exploredEdges.add(edgeId);
-    }
-  }
-
-  // Path reconstruction
-  let pathNodes: Int32Array = new Int32Array(0);
-  let pathEdges: Int32Array = new Int32Array(0);
-  let distanceMeters = 0;
-  let travelTimeSeconds = 0;
-
-  if (found || startNode === endNode) {
-    const nodes: number[] = [];
-    const edges: number[] = [];
-
-    let curr = endNode;
-    while (curr !== startNode && curr !== -1) {
-      nodes.push(curr);
-      const e = parentEdge[curr];
-      if (e !== -1) {
-        edges.push(e);
-        distanceMeters += graph.edgeLengths[e];
-        travelTimeSeconds += graph.edgeLengths[e] / Math.max(0.1, graph.edgeSpeeds[e]);
+      if (exploredEdges[edgeId] === 0) {
+        exploredEdges[edgeId] = 1;
+        exploredEdgeCount++;
       }
-      curr = parentNode[curr];
-    }
-    nodes.push(startNode);
-
-    nodes.reverse();
-    edges.reverse();
-
-    pathNodes = new Int32Array(nodes);
-    pathEdges = new Int32Array(edges);
+    });
   }
 
-  const finishedEvents = collector.finish();
-  const runtimeMs = performance.now() - startTime;
-
-  return {
-    ...finishedEvents,
-    pathNodes,
-    pathEdges,
+  return finalizeGraphRun(
+    collector,
+    graph,
+    startNode,
+    endNode,
     found,
+    parentNode,
+    parentEdge,
     visitedNodeCount,
-    exploredEdgeCount: exploredEdges.size,
-    distanceMeters,
-    travelTimeSeconds,
-    runtimeMs,
+    exploredEdgeCount,
     mode,
-  };
-}
-
-function createEmptyRun(mode: GraphCostMode, runtimeMs: number): GraphRun {
-  return {
-    edgeIds: new Int32Array(0),
-    fromNodes: new Int32Array(0),
-    toNodes: new Int32Array(0),
-    kinds: new Uint8Array(0),
-    pathNodes: new Int32Array(0),
-    pathEdges: new Int32Array(0),
-    found: false,
-    visitedNodeCount: 0,
-    exploredEdgeCount: 0,
-    distanceMeters: 0,
-    travelTimeSeconds: 0,
-    runtimeMs,
-    mode,
-  };
+    startTime,
+    profile
+  );
 }

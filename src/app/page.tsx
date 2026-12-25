@@ -1,8 +1,10 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect } from 'react';
 import dynamic from 'next/dynamic';
 import { TopBar } from '@/components/TopBar';
+import { HomeWorkspaceStrip } from '@/components/HomeWorkspaceStrip';
+import { HomeLaunchpad } from '@/components/HomeLaunchpad';
 import { Sidebar } from '@/components/Sidebar';
 import { TimelineBar } from '@/components/TimelineBar';
 import { Legend } from '@/components/Legend';
@@ -32,16 +34,56 @@ export default function SimulatorPage() {
   const toastMessage = useSimStore((s) => s.toastMessage);
   const setToastMessage = useSimStore((s) => s.setToastMessage);
 
+  // Keyboard shortcuts for simulator playback and cancellation
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT')
+      ) {
+        return;
+      }
+
+      const state = useSimStore.getState();
+      if (e.code === 'Space' && state.graphRun) {
+        e.preventDefault();
+        state.setIsPlaying(!state.isPlaying);
+      } else if (e.code === 'ArrowRight' && state.graphRun) {
+        e.preventDefault();
+        state.stepPlayback(25);
+      } else if (e.code === 'ArrowLeft' && state.graphRun) {
+        e.preventDefault();
+        state.stepPlayback(-25);
+      } else if (e.key === 'r' || e.key === 'R') {
+        if (state.graphRun) {
+          state.setPlaybackIndex(0);
+          state.setIsPlaying(true);
+        }
+      } else if (e.code === 'Escape') {
+        state.cancelComputation();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   return (
     <div className="flex flex-col h-screen w-screen overflow-hidden bg-bg text-fg">
-      {/* 1. Top Bar (h-12) */}
+      {/* 1. Top Bar (h-12) & Unified Workspace Dock */}
       <TopBar />
+      <HomeWorkspaceStrip />
 
       {/* 2. Main Content: Map + Canvas (left) and Sidebar (right) */}
       <div className="relative flex-1 flex overflow-hidden">
         {/* Map View Container (fills remaining viewport) */}
         <main className="relative flex-1 h-full w-full overflow-hidden bg-bg">
           <MapView />
+
+          {/* Interactive Feature Launchpad on initial empty home state */}
+          <HomeLaunchpad />
 
           {/* Floating Legend in bottom-left (Section 5.5) */}
           <div className="absolute bottom-4 left-4 z-20 pointer-events-auto">

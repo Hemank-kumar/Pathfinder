@@ -1,23 +1,29 @@
 /**
  * Binary Min-Heap Priority Queue.
- * Optimized for pathfinding algorithms with numeric priorities.
+ * Optimized for pathfinding algorithms with numeric priorities and optional tie-breaking.
  */
 
 export interface HeapNode<T> {
   item: T;
   priority: number;
+  tieBreak: number;
 }
+
+export type PriorityComparator<T> = (a: HeapNode<T>, b: HeapNode<T>) => number;
 
 export class PriorityQueue<T> {
   private heap: HeapNode<T>[] = [];
+  private readonly compare: PriorityComparator<T>;
 
-  constructor() {}
+  constructor(compare: PriorityComparator<T> = (a, b) => a.priority - b.priority) {
+    this.compare = compare;
+  }
 
   /**
-   * Insert an element with a given priority.
+   * Insert an element with a primary priority and optional secondary tie-break score.
    */
-  push(item: T, priority: number): void {
-    const node: HeapNode<T> = { item, priority };
+  push(item: T, priority: number, tieBreak: number = 0): void {
+    const node: HeapNode<T> = { item, priority, tieBreak };
     this.heap.push(node);
     this.bubbleUp(this.heap.length - 1);
   }
@@ -74,9 +80,9 @@ export class PriorityQueue<T> {
   private bubbleUp(n: number): void {
     const element = this.heap[n];
     while (n > 0) {
-      const parentN = Math.floor((n - 1) / 2);
+      const parentN = (n - 1) >> 1;
       const parent = this.heap[parentN];
-      if (element.priority >= parent.priority) break;
+      if (this.compare(element, parent) >= 0) break;
       this.heap[parentN] = element;
       this.heap[n] = parent;
       n = parentN;
@@ -90,27 +96,20 @@ export class PriorityQueue<T> {
     while (true) {
       const child2N = (n + 1) * 2;
       const child1N = child2N - 1;
-      let swap: number | null = null;
-      let leftChildPriority = 0;
+      let swap = -1;
 
-      if (child1N < length) {
-        leftChildPriority = this.heap[child1N].priority;
-        if (leftChildPriority < element.priority) {
-          swap = child1N;
-        }
+      if (child1N < length && this.compare(this.heap[child1N], element) < 0) {
+        swap = child1N;
       }
 
       if (child2N < length) {
-        const rightChildPriority = this.heap[child2N].priority;
-        if (
-          (swap === null && rightChildPriority < element.priority) ||
-          (swap !== null && rightChildPriority < leftChildPriority)
-        ) {
+        const cmpTarget = swap === -1 ? element : this.heap[swap];
+        if (this.compare(this.heap[child2N], cmpTarget) < 0) {
           swap = child2N;
         }
       }
 
-      if (swap === null) break;
+      if (swap === -1) break;
       this.heap[n] = this.heap[swap];
       this.heap[swap] = element;
       n = swap;

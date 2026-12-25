@@ -35,7 +35,7 @@ export function TopBar() {
       {/* App Title */}
       <div className="flex items-center gap-3 shrink-0">
         <Link href="/" className="text-base font-semibold text-fg hover:text-primary transition-colors leading-none">
-          City Pathfinding Simulator
+          Pathfinder 2.0
         </Link>
       </div>
 
@@ -62,18 +62,54 @@ export function TopBar() {
           ))}
         </div>
 
-        {/* Links to Sandbox & Design System */}
+        {/* Links to Labs, Datasets & Design System */}
         <Link
           href="/sandbox"
           className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden sm:block"
         >
-          Sandbox
+          Grid Lab
+        </Link>
+        <Link
+          href="/compare"
+          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden sm:block"
+        >
+          Compare
+        </Link>
+        <Link
+          href="/benchmark"
+          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden md:block"
+        >
+          Benchmark
+        </Link>
+        <Link
+          href="/scenarios"
+          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden lg:block"
+        >
+          Scenarios
+        </Link>
+        <Link
+          href="/analysis"
+          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden xl:block"
+        >
+          Analysis
+        </Link>
+        <Link
+          href="/learn"
+          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden lg:block"
+        >
+          Learn
+        </Link>
+        <Link
+          href="/datasets"
+          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden sm:block"
+        >
+          Datasets
         </Link>
         <Link
           href="/design"
-          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden sm:block"
+          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden md:block"
         >
-          Design System
+          Design
         </Link>
 
         {/* Theme Toggle Button */}

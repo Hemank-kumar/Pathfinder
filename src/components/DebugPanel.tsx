@@ -97,6 +97,10 @@ export function DebugPanel() {
           [cx - 1, cy],
           [cx, cy + 1],
           [cx, cy - 1],
+          [cx + 1, cy + 1],
+          [cx - 1, cy + 1],
+          [cx + 1, cy - 1],
+          [cx - 1, cy - 1],
         ];
 
         for (const [nx, ny] of neighbors) {
@@ -158,7 +162,7 @@ export function DebugPanel() {
     <div
       role="region"
       aria-label="Diagnostic Debug Panel"
-      className="fixed top-14 right-4 z-50 bg-surface/95 backdrop-blur-md border border-line-strong rounded-lg shadow-md p-3 text-[11px] font-mono text-fg w-84 max-h-[85vh] overflow-y-auto space-y-2 select-text"
+      className="fixed top-14 right-4 z-50 bg-surface border border-line-strong rounded-md shadow-sm p-3 text-[11px] font-mono text-fg w-84 max-h-[85vh] overflow-y-auto space-y-2 select-text"
     >
       <div className="flex items-center justify-between border-b border-line pb-1.5 font-sans">
         <div className="flex items-center gap-1.5">

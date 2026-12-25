@@ -1,8 +1,7 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  MapContainer,
   TileLayer,
   Marker,
   Popup,
@@ -10,11 +9,10 @@ import {
   useMap,
   useMapEvents,
 } from 'react-leaflet';
+import { SafeMapContainer as MapContainer } from './SafeMapContainer';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { useSimStore, LatLng } from '@/store/useSimStore';
-import { snapToNearestRoad } from '@/lib/data/snapping';
-import { RoadCanvasOverlay } from './RoadCanvasOverlay';
 import { RoadExplorationCanvas } from './RoadExplorationCanvas';
 import { useRoadPlayback } from '@/lib/viz/useRoadPlayback';
 
@@ -61,18 +59,15 @@ const createWaypointIcon = (type: 'start' | 'end') => {
 
 function MapController() {
   const map = useMap();
-  const viewMode = useSimStore((s) => s.viewMode);
   const flyToTarget = useSimStore((s) => s.flyToTarget);
   const setFlyToTarget = useSimStore((s) => s.setFlyToTarget);
   const setViewport = useSimStore((s) => s.setViewport);
+  const placementTarget = useSimStore((s) => s.placementTarget);
+  const setPlacementTarget = useSimStore((s) => s.setPlacementTarget);
   const startCoord = useSimStore((s) => s.startCoord);
   const endCoord = useSimStore((s) => s.endCoord);
-  const setStartCoord = useSimStore((s) => s.setStartCoord);
-  const setEndCoord = useSimStore((s) => s.setEndCoord);
   const snapAndSetStartCoord = useSimStore((s) => s.snapAndSetStartCoord);
   const snapAndSetEndCoord = useSimStore((s) => s.snapAndSetEndCoord);
-  const bounds = useSimStore((s) => s.bounds);
-  const gridData = useSimStore((s) => s.gridData);
   const isDrawingBox = useSimStore((s) => s.isDrawingBox);
   const setIsDrawingBox = useSimStore((s) => s.setIsDrawingBox);
   const boxStartCoord = useSimStore((s) => s.boxStartCoord);
@@ -81,6 +76,24 @@ function MapController() {
   const setErrorMessage = useSimStore((s) => s.setErrorMessage);
 
   const [mousePreview, setMousePreview] = useState<LatLng | null>(null);
+  const dragStartRef = useRef<LatLng | null>(null);
+  const suppressNextClickRef = useRef(false);
+
+  // Lock map panning/zooming while drawing a custom rectangle so drag-to-draw works seamlessly
+  useEffect(() => {
+    if (isDrawingBox) {
+      map.dragging.disable();
+      map.doubleClickZoom.disable();
+    } else {
+      map.dragging.enable();
+      map.doubleClickZoom.enable();
+      dragStartRef.current = null;
+    }
+    return () => {
+      map.dragging.enable();
+      map.doubleClickZoom.enable();
+    };
+  }, [isDrawingBox, map]);
 
   // Handle flyTo animation when user selects from search bar or preset
   useEffect(() => {
@@ -93,74 +106,93 @@ function MapController() {
     }
   }, [flyToTarget, map, setFlyToTarget]);
 
+  const finishDrawnRectangle = (a: LatLng, b: LatLng) => {
+    const south = Math.min(a.lat, b.lat);
+    const north = Math.max(a.lat, b.lat);
+    const west = Math.min(a.lng, b.lng);
+    const east = Math.max(a.lng, b.lng);
+
+    setIsDrawingBox(false);
+    setBoxStartCoord(null);
+    setMousePreview(null);
+    dragStartRef.current = null;
+
+    if (north - south <= 0.00015 || east - west <= 0.00015) {
+      setErrorMessage('Rectangle was too tiny — click and drag (or click two wide corners) to draw a street area.');
+      return;
+    }
+
+    const insideBox = (pt: LatLng | null) =>
+      !!pt && pt.lat >= south && pt.lat <= north && pt.lng >= west && pt.lng <= east;
+
+    fetchRoadsForBounds(
+      { south, west, north, east },
+      { preserveEndpoints: insideBox(startCoord) || insideBox(endCoord) }
+    );
+  };
+
   useMapEvents({
     moveend: () => {
       const center = map.getCenter();
       setViewport([center.lat, center.lng], map.getZoom());
+    },
+    mousedown: (e) => {
+      if (!isDrawingBox) return;
+      if (!boxStartCoord) {
+        const pt = { lat: e.latlng.lat, lng: e.latlng.lng };
+        dragStartRef.current = pt;
+        setBoxStartCoord(pt);
+        setMousePreview(pt);
+      }
     },
     mousemove: (e) => {
       if (isDrawingBox && boxStartCoord) {
         setMousePreview({ lat: e.latlng.lat, lng: e.latlng.lng });
       }
     },
+    mouseup: (e) => {
+      if (!isDrawingBox || !dragStartRef.current) return;
+      const startPt = dragStartRef.current;
+      const endPt = { lat: e.latlng.lat, lng: e.latlng.lng };
+      const latDelta = Math.abs(endPt.lat - startPt.lat);
+      const lngDelta = Math.abs(endPt.lng - startPt.lng);
+      dragStartRef.current = null;
+
+      // If user dragged > ~20m, complete rectangle on mouseup directly
+      if (latDelta > 0.0002 && lngDelta > 0.0002) {
+        suppressNextClickRef.current = true;
+        finishDrawnRectangle(startPt, endPt);
+      }
+    },
     click: (e) => {
-      // 1. Box selection mode
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
+
+      // 1. Box selection mode (click two opposite corners fallback)
       if (isDrawingBox) {
         if (!boxStartCoord) {
           setBoxStartCoord({ lat: e.latlng.lat, lng: e.latlng.lng });
         } else {
-          const south = Math.min(boxStartCoord.lat, e.latlng.lat);
-          const north = Math.max(boxStartCoord.lat, e.latlng.lat);
-          const west = Math.min(boxStartCoord.lng, e.latlng.lng);
-          const east = Math.max(boxStartCoord.lng, e.latlng.lng);
-
-          setIsDrawingBox(false);
-          setBoxStartCoord(null);
-          setMousePreview(null);
-
-          fetchRoadsForBounds({ south, west, north, east });
+          finishDrawnRectangle(boxStartCoord, { lat: e.latlng.lat, lng: e.latlng.lng });
         }
         return;
       }
 
-      // 2. Waypoint placement mode
-      let targetCoord = { lat: e.latlng.lat, lng: e.latlng.lng };
-
-      if (bounds) {
-        const isInside =
-          targetCoord.lat >= bounds.south &&
-          targetCoord.lat <= bounds.north &&
-          targetCoord.lng >= bounds.west &&
-          targetCoord.lng <= bounds.east;
-
-        if (!isInside) {
-          setErrorMessage('Please click on a street inside the highlighted bounding box.');
-          return;
-        }
-      }
-
+      // 2. Real-street waypoint placement (click anywhere inside or outside box)
+      const targetCoord = { lat: e.latlng.lat, lng: e.latlng.lng };
       setErrorMessage(null);
 
-      if (viewMode === 'road_network') {
-        if (!startCoord) {
-          snapAndSetStartCoord(targetCoord);
-        } else if (!endCoord) {
-          snapAndSetEndCoord(targetCoord);
-        }
+      const assignStart =
+        placementTarget === 'start' || (placementTarget === 'auto' && !startCoord);
+
+      if (assignStart) {
+        snapAndSetStartCoord(targetCoord);
+        if (placementTarget === 'start') setPlacementTarget('auto');
       } else {
-        let targetPoint = null;
-        if (gridData) {
-          const snapped = snapToNearestRoad(targetCoord, gridData);
-          if (snapped) {
-            targetCoord = snapped.coord;
-            targetPoint = snapped.point;
-          }
-        }
-        if (!startCoord) {
-          setStartCoord(targetCoord, targetPoint);
-        } else if (!endCoord) {
-          setEndCoord(targetCoord, targetPoint);
-        }
+        snapAndSetEndCoord(targetCoord);
+        if (placementTarget === 'end') setPlacementTarget('auto');
       }
     },
   });
@@ -180,6 +212,7 @@ function MapController() {
             dashArray: '4, 4',
             fillColor: 'var(--primary)',
             fillOpacity: 0.1,
+            interactive: false,
           }}
         />
       )}
@@ -187,15 +220,65 @@ function MapController() {
   );
 }
 
+function SyncViewportController({
+  slot,
+  mapsRef,
+  isSyncingRef,
+}: {
+  slot: 'primary' | 'secondary';
+  mapsRef: React.MutableRefObject<{ primary: L.Map | null; secondary: L.Map | null }>;
+  isSyncingRef: React.MutableRefObject<boolean>;
+}) {
+  const map = useMap();
+
+  useEffect(() => {
+    const maps = mapsRef.current;
+    maps[slot] = map;
+    return () => {
+      if (maps[slot] === map) {
+        maps[slot] = null;
+      }
+    };
+  }, [map, slot, mapsRef]);
+
+  useMapEvents({
+    move: () => {
+      if (isSyncingRef.current) return;
+      const other = mapsRef.current[slot === 'primary' ? 'secondary' : 'primary'];
+      if (!other) return;
+      isSyncingRef.current = true;
+      other.setView(map.getCenter(), map.getZoom(), { animate: false });
+      isSyncingRef.current = false;
+    },
+    zoom: () => {
+      if (isSyncingRef.current) return;
+      const other = mapsRef.current[slot === 'primary' ? 'secondary' : 'primary'];
+      if (!other) return;
+      isSyncingRef.current = true;
+      other.setView(map.getCenter(), map.getZoom(), { animate: false });
+      isSyncingRef.current = false;
+    },
+  });
+
+  return null;
+}
+
 export default function MapView() {
   useRoadPlayback();
 
-  const viewMode = useSimStore((s) => s.viewMode);
+  const dualMapsRef = useRef<{ primary: L.Map | null; secondary: L.Map | null }>({
+    primary: null,
+    secondary: null,
+  });
+  const isSyncingViewportRef = useRef(false);
+
   const center = useSimStore((s) => s.center);
   const zoom = useSimStore((s) => s.zoom);
   const bounds = useSimStore((s) => s.bounds);
   const startCoord = useSimStore((s) => s.startCoord);
   const endCoord = useSimStore((s) => s.endCoord);
+  const snapAndSetStartCoord = useSimStore((s) => s.snapAndSetStartCoord);
+  const snapAndSetEndCoord = useSimStore((s) => s.snapAndSetEndCoord);
   const isDrawingBox = useSimStore((s) => s.isDrawingBox);
   const algorithm = useSimStore((s) => s.algorithm);
   const compareMode = useSimStore((s) => s.compareMode);
@@ -210,8 +293,7 @@ export default function MapView() {
   const attribution =
     '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors';
 
-  const isRoadMode = viewMode === 'road_network';
-  const showDualMaps = isRoadMode && compareMode && compareRun !== null;
+  const showDualMaps = compareMode && compareRun !== null;
 
   if (showDualMaps) {
     return (
@@ -238,6 +320,7 @@ export default function MapView() {
                   dashArray: '5, 5',
                   fillColor: 'var(--fg)',
                   fillOpacity: 0.04,
+                  interactive: false,
                 }}
               />
             )}
@@ -248,6 +331,11 @@ export default function MapView() {
             {endCoord && (
               <Marker position={[endCoord.lat, endCoord.lng]} icon={endIcon} />
             )}
+            <SyncViewportController
+              slot="primary"
+              mapsRef={dualMapsRef}
+              isSyncingRef={isSyncingViewportRef}
+            />
             <MapController />
           </MapContainer>
         </div>
@@ -274,6 +362,7 @@ export default function MapView() {
                   dashArray: '5, 5',
                   fillColor: 'var(--fg)',
                   fillOpacity: 0.04,
+                  interactive: false,
                 }}
               />
             )}
@@ -288,6 +377,11 @@ export default function MapView() {
             {endCoord && (
               <Marker position={[endCoord.lat, endCoord.lng]} icon={endIcon} />
             )}
+            <SyncViewportController
+              slot="secondary"
+              mapsRef={dualMapsRef}
+              isSyncingRef={isSyncingViewportRef}
+            />
           </MapContainer>
         </div>
       </div>
@@ -322,15 +416,25 @@ export default function MapView() {
           />
         )}
 
-        {/* Render Canvas Overlay based on viewMode */}
-        {isRoadMode ? <RoadExplorationCanvas /> : <RoadCanvasOverlay />}
+        {/* Render Vector Street Network Canvas (never a raster grid overlay on the map) */}
+        <RoadExplorationCanvas />
 
-        {/* Start Waypoint */}
+        {/* Start Waypoint (draggable anywhere) */}
         {startCoord && (
-          <Marker position={[startCoord.lat, startCoord.lng]} icon={startIcon}>
+          <Marker
+            position={[startCoord.lat, startCoord.lng]}
+            icon={startIcon}
+            draggable={!isDrawingBox}
+            eventHandlers={{
+              dragend: (ev) => {
+                const latLng = ev.target.getLatLng();
+                snapAndSetStartCoord({ lat: latLng.lat, lng: latLng.lng });
+              },
+            }}
+          >
             <Popup className="custom-popup">
               <div className="text-xs">
-                <span className="font-semibold text-fg">Start point</span>
+                <span className="font-semibold text-fg">Start point (drag to move)</span>
                 <div className="font-mono text-[11px] text-fg-subtle">
                   {startCoord.lat.toFixed(5)}, {startCoord.lng.toFixed(5)}
                 </div>
@@ -339,12 +443,22 @@ export default function MapView() {
           </Marker>
         )}
 
-        {/* End Waypoint */}
+        {/* End Waypoint (draggable anywhere) */}
         {endCoord && (
-          <Marker position={[endCoord.lat, endCoord.lng]} icon={endIcon}>
+          <Marker
+            position={[endCoord.lat, endCoord.lng]}
+            icon={endIcon}
+            draggable={!isDrawingBox}
+            eventHandlers={{
+              dragend: (ev) => {
+                const latLng = ev.target.getLatLng();
+                snapAndSetEndCoord({ lat: latLng.lat, lng: latLng.lng });
+              },
+            }}
+          >
             <Popup className="custom-popup">
               <div className="text-xs">
-                <span className="font-semibold text-fg">Destination</span>
+                <span className="font-semibold text-fg">Destination (drag to move)</span>
                 <div className="font-mono text-[11px] text-fg-subtle">
                   {endCoord.lat.toFixed(5)}, {endCoord.lng.toFixed(5)}
                 </div>

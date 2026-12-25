@@ -1,4 +1,4 @@
-import { MapBounds, LatLng } from '@/store/useSimStore';
+import { LatLng, MapBounds } from '@/domain/types';
 
 const EARTH_RADIUS_METERS = 6371000;
 

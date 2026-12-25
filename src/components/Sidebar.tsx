@@ -1,12 +1,13 @@
 'use client';
 
-import React, { useState } from 'react';
+import React from 'react';
+import Link from 'next/link';
 import { useSimStore } from '@/store/useSimStore';
-import { AlgorithmId, GridData } from '@/lib/algorithms/types';
+import { RecordingLevel, TravelProfile } from '@/domain/types';
+import { getAlgorithmCapability } from '@/domain/routing/registry';
+import { AlgorithmId } from '@/lib/algorithms/types';
 import { GraphAlgorithmId } from '@/lib/algorithms/graphVersions';
-import { runAlgorithm } from '@/lib/algorithms';
 import { createBBoxFromCenter } from '@/lib/data/geo';
-import { snapToNearestRoad } from '@/lib/data/snapping';
 import {
   Card,
   Button,
@@ -21,8 +22,6 @@ import {
   Square,
   Crosshair,
   Play,
-  ChevronDown,
-  ChevronUp,
   AlertCircle,
   Columns2,
   Route,
@@ -34,26 +33,23 @@ export function Sidebar() {
   const bounds = useSimStore((s) => s.bounds);
   const startCoord = useSimStore((s) => s.startCoord);
   const endCoord = useSimStore((s) => s.endCoord);
-  const startPoint = useSimStore((s) => s.startPoint);
-  const endPoint = useSimStore((s) => s.endPoint);
-  const startNodeId = useSimStore((s) => s.startNodeId);
-  const endNodeId = useSimStore((s) => s.endNodeId);
-  const setStartCoord = useSimStore((s) => s.setStartCoord);
-  const setEndCoord = useSimStore((s) => s.setEndCoord);
   const algorithm = useSimStore((s) => s.algorithm);
   const setAlgorithm = useSimStore((s) => s.setAlgorithm);
-  const algorithmOptions = useSimStore((s) => s.algorithmOptions);
-  const setAlgorithmOptions = useSimStore((s) => s.setAlgorithmOptions);
-  const speed = useSimStore((s) => s.speed);
-  const setSpeed = useSimStore((s) => s.setSpeed);
   const resetSimulation = useSimStore((s) => s.resetSimulation);
 
   // Road Network Exploration Mode State
-  const viewMode = useSimStore((s) => s.viewMode);
-  const setViewMode = useSimStore((s) => s.setViewMode);
   const roadGraph = useSimStore((s) => s.roadGraph);
   const costMode = useSimStore((s) => s.costMode);
   const setCostMode = useSimStore((s) => s.setCostMode);
+  const travelProfile = useSimStore((s) => s.travelProfile);
+  const setTravelProfile = useSimStore((s) => s.setTravelProfile);
+  const recordingLevel = useSimStore((s) => s.recordingLevel);
+  const setRecordingLevel = useSimStore((s) => s.setRecordingLevel);
+  const jobLifecycle = useSimStore((s) => s.jobLifecycle);
+  const cancelRoadFetch = useSimStore((s) => s.cancelRoadFetch);
+  const cancelComputation = useSimStore((s) => s.cancelComputation);
+  const inspectedNode = useSimStore((s) => s.inspectedNode);
+  const inspectedEdge = useSimStore((s) => s.inspectedEdge);
   const graphRun = useSimStore((s) => s.graphRun);
   const eventsPerFrame = useSimStore((s) => s.eventsPerFrame);
   const setEventsPerFrame = useSimStore((s) => s.setEventsPerFrame);
@@ -70,51 +66,41 @@ export function Sidebar() {
   const playbackIndex = useSimStore((s) => s.playbackIndex);
   const comparePlaybackIndex = useSimStore((s) => s.comparePlaybackIndex);
   const elapsedTimeMs = useSimStore((s) => s.elapsedTimeMs);
-  const setElapsedTimeMs = useSimStore((s) => s.setElapsedTimeMs);
   const compareElapsedTimeMs = useSimStore((s) => s.compareElapsedTimeMs);
   const primaryCompleted = useSimStore((s) => s.primaryCompleted);
   const compareCompleted = useSimStore((s) => s.compareCompleted);
-  const currentStep = useSimStore((s) => s.currentStep);
 
-  const gridData = useSimStore((s) => s.gridData);
   const isDrawingBox = useSimStore((s) => s.isDrawingBox);
   const setIsDrawingBox = useSimStore((s) => s.setIsDrawingBox);
   const fetchRoadsForBounds = useSimStore((s) => s.fetchRoadsForBounds);
-
-  const setStatus = useSimStore((s) => s.setStatus);
-  const setCurrentStep = useSimStore((s) => s.setCurrentStep);
-  const setTotalSteps = useSimStore((s) => s.setTotalSteps);
-  const simulationResult = useSimStore((s) => s.simulationResult);
-  const setSimulationResult = useSimStore((s) => s.setSimulationResult);
+  const expandBounds = useSimStore((s) => s.expandBounds);
+  const fitBoundsToEndpoints = useSimStore((s) => s.fitBoundsToEndpoints);
+  const placementTarget = useSimStore((s) => s.placementTarget);
+  const setPlacementTarget = useSimStore((s) => s.setPlacementTarget);
 
   const errorMessage = useSimStore((s) => s.errorMessage);
   const setErrorMessage = useSimStore((s) => s.setErrorMessage);
-  const setToastMessage = useSimStore((s) => s.setToastMessage);
 
   const finalPath = useSimStore((s) => s.finalPath);
-  const setFinalPath = useSimStore((s) => s.setFinalPath);
   const showFinalPath = useSimStore((s) => s.showFinalPath);
   const setShowFinalPath = useSimStore((s) => s.setShowFinalPath);
-  const setFinalPathProgress = useSimStore((s) => s.setFinalPathProgress);
   const noPathFoundReason = useSimStore((s) => s.noPathFoundReason);
-  const setNoPathFoundReason = useSimStore((s) => s.setNoPathFoundReason);
-
-  const [optionsOpen, setOptionsOpen] = useState(false);
 
   // Step hint text through the flow
   const getStepHint = () => {
-    if (!bounds) return 'Select an area to explore';
-    if (!startCoord) return 'Click the map to set the start';
-    if (!endCoord) return 'Click the map to set the destination';
+    if (isDrawingBox) return 'Drag a rectangle (or click 2 opposite corners)';
+    if (!startCoord) return 'Click anywhere on map to place Start (or draw box)';
+    if (!endCoord) return 'Click anywhere on map to place Destination';
+    if (!bounds) return 'Press Run to auto-load streets for Start & Destination';
     if (status !== 'running' && status !== 'completed') return 'Choose an algorithm and press Run';
-    if (status === 'running') return 'Exploring road network in real-time...';
-    return 'Search complete. Shortest route visualized.';
+    if (status === 'running') return 'Exploring streets from Start & End...';
+    return 'Search complete. Shortest street route visualized.';
   };
 
   const handleUseCurrentView = async () => {
     setIsDrawingBox(false);
     const bbox = createBBoxFromCenter({ lat: center[0], lng: center[1] }, 1000);
-    await fetchRoadsForBounds(bbox);
+    await fetchRoadsForBounds(bbox, { preserveEndpoints: Boolean(startCoord || endCoord) });
   };
 
   const handleToggleDrawBox = () => {
@@ -124,97 +110,17 @@ export function Sidebar() {
     }
   };
 
-  // Run Road Graph Search
+  // Run Road Graph Search (supports auto-loading corridor when Start & End are placed outside box)
   const handleRunRoadGraphSearch = () => {
-    if (!roadGraph) {
-      setErrorMessage('Please select an area first.');
-      return;
-    }
-    if (startNodeId === null || endNodeId === null) {
-      setErrorMessage('Please click the map to set both start and destination points.');
+    if (!startCoord || !endCoord) {
+      setErrorMessage('Please click the map to set both Start and Destination points.');
       return;
     }
     setErrorMessage(null);
     runGraphSearch();
   };
 
-  // Run Raster Grid Search
-  const handleRunGridAlgorithm = () => {
-    if (!gridData) {
-      setErrorMessage('Please select an area first (click "Use view" or "Draw box").');
-      return;
-    }
-
-    let effectiveStart = startPoint;
-    let effectiveEnd = endPoint;
-
-    if (!effectiveStart && startCoord) {
-      const snapped = snapToNearestRoad(startCoord, gridData);
-      if (snapped) {
-        effectiveStart = snapped.point;
-        setStartCoord(snapped.coord, snapped.point);
-      }
-    }
-
-    if (!effectiveEnd && endCoord) {
-      const snapped = snapToNearestRoad(endCoord, gridData);
-      if (snapped) {
-        effectiveEnd = snapped.point;
-        setEndCoord(snapped.coord, snapped.point);
-      }
-    }
-
-    if (!effectiveStart || !effectiveEnd) {
-      setErrorMessage('Please click the map to place both a Start and Target point.');
-      return;
-    }
-
-    setErrorMessage(null);
-
-    const grid: GridData = {
-      width: gridData.width,
-      height: gridData.height,
-      cells: gridData.matrix,
-    };
-
-    const result = runAlgorithm(algorithm, grid, effectiveStart, effectiveEnd, algorithmOptions);
-    const realDistanceKm = (result.path.length * gridData.cellSizeMeters) / 1000;
-
-    setSimulationResult({
-      steps: result.steps,
-      path: result.path,
-      visitedCount: result.visitedCount,
-      pathLength: result.path.length,
-      runtimeMs: result.runtimeMs,
-      realDistanceKm,
-    });
-
-    if (result.found && result.path.length > 0) {
-      setFinalPath({
-        kind: 'grid',
-        points: result.path,
-        realDistanceMeters: result.path.length * gridData.cellSizeMeters,
-        cellCount: result.path.length,
-      });
-      setFinalPathProgress(0);
-      setNoPathFoundReason(null);
-    } else {
-      const reason =
-        'No path connects these points (start/destination blocked or in disconnected areas).';
-      setFinalPath(null);
-      setNoPathFoundReason(reason);
-      setToastMessage(reason);
-      setErrorMessage(reason);
-    }
-
-    setTotalSteps(result.steps.length);
-    setCurrentStep(0);
-    setElapsedTimeMs(0);
-    setStatus('running');
-  };
-
   const isBusy = status === 'loading_roads' || status === 'rasterizing';
-  const isRoadMode = viewMode === 'road_network';
 
   // Compare mode best value calculation helpers
   const comparePrimaryEdges = graphRun ? graphRun.exploredEdgeCount : 0;
@@ -234,33 +140,23 @@ export function Sidebar() {
       {/* Sidebar Header & Flow Step Hint */}
       <div className="px-4 py-3 border-b border-line shrink-0 space-y-2 bg-surface">
         <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold uppercase tracking-wider text-fg-muted">
-            Mode
-          </span>
-          {bounds && (
+          <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-fg-muted">
+            <Route size={14} className="text-primary" />
+            <span>Street Network</span>
+          </div>
+          {bounds ? (
             <Badge variant="neutral" className="text-[10px] font-mono">
               Area ready
             </Badge>
+          ) : (
+            <Link
+              href="/sandbox"
+              className="text-[10px] text-fg-subtle hover:text-fg underline underline-offset-2"
+            >
+              Grid Lab &rarr;
+            </Link>
           )}
         </div>
-
-        {/* 1. Mode Segmented Control: Road network | Grid */}
-        <SegmentedControl
-          value={viewMode}
-          onChange={(val) => setViewMode(val as 'grid' | 'road_network')}
-          options={[
-            {
-              value: 'road_network',
-              label: 'Road network',
-              icon: <Route size={14} />,
-            },
-            {
-              value: 'grid',
-              label: 'Grid',
-              icon: <Square size={14} />,
-            },
-          ]}
-        />
 
         {/* Dynamic step hint text */}
         <div className="px-2.5 py-1.5 rounded-md bg-surface-2 border border-line text-xs font-medium text-fg flex items-center gap-2">
@@ -292,7 +188,7 @@ export function Sidebar() {
         )}
 
         {/* Card 1: Area Selection */}
-        <Card title="1. Select city area" description="Fetch real OpenStreetMap vector roads">
+        <Card title="1. Select city area" description="Optional box — or place pins anywhere">
           <div className="space-y-2">
             <Button
               variant="secondary"
@@ -311,14 +207,63 @@ export function Sidebar() {
               disabled={isBusy || status === 'running'}
               onClick={handleToggleDrawBox}
             >
-              {isDrawingBox ? 'Click opposite corners' : 'Draw custom rectangle'}
+              {isDrawingBox ? 'Drag box or click 2 corners' : 'Draw custom rectangle'}
             </Button>
+
+            {bounds && (
+              <div className="grid grid-cols-2 gap-1.5">
+                <Button
+                  variant="secondary"
+                  disabled={isBusy || status === 'running'}
+                  onClick={() => void expandBounds(1.5)}
+                >
+                  Expand (+50%)
+                </Button>
+                <Button
+                  variant="secondary"
+                  disabled={isBusy || status === 'running' || !startCoord || !endCoord}
+                  onClick={() => void fitBoundsToEndpoints()}
+                >
+                  Fit Start–End
+                </Button>
+              </div>
+            )}
+
+            {isBusy && (
+              <Button
+                variant="ghost"
+                fullWidth
+                onClick={cancelRoadFetch}
+              >
+                Cancel road load
+              </Button>
+            )}
+
+            {!bounds && !isBusy && (
+              <Link
+                href="/datasets"
+                className="block text-center text-[11px] text-fg-muted hover:text-fg underline underline-offset-2 pt-1"
+              >
+                Or load an offline bundled dataset
+              </Link>
+            )}
           </div>
         </Card>
 
         {/* Card 2: Waypoints */}
-        <Card title="2. Set waypoints" description="Intersections snap automatically">
+        <Card title="2. Set waypoints" description="Click or drag markers anywhere (no box limit)">
           <div className="space-y-2 text-xs">
+            <SegmentedControl<'auto' | 'start' | 'end'>
+              size="sm"
+              value={placementTarget}
+              onChange={setPlacementTarget}
+              options={[
+                { value: 'auto', label: 'Auto' },
+                { value: 'start', label: 'Set Start' },
+                { value: 'end', label: 'Set End' },
+              ]}
+            />
+
             <div className="flex items-center justify-between p-2 rounded-md bg-surface-2 border border-line">
               <div className="flex items-center gap-2">
                 <span className="w-2.5 h-2.5 rounded-full bg-[var(--viz-start)]" />
@@ -359,28 +304,37 @@ export function Sidebar() {
               label="Search algorithm"
               value={algorithm}
               onChange={(e) => setAlgorithm(e.target.value as AlgorithmId)}
-              options={
-                isRoadMode
-                  ? [
-                      { value: 'astar', label: 'A* Search (Direct Wave)' },
-                      { value: 'dijkstra', label: "Dijkstra's Algorithm (Uniform Wave)" },
-                      { value: 'greedy', label: 'Greedy Best-First (Narrow)' },
-                      { value: 'bfs', label: 'Breadth-First Search (BFS)' },
-                      { value: 'dfs', label: 'Depth-First Search (DFS - Wandering)' },
-                    ]
-                  : [
-                      { value: 'astar', label: 'A* Search (Optimal & Fast)' },
-                      { value: 'dijkstra', label: "Dijkstra's Algorithm (Uniform)" },
-                      { value: 'bfs', label: 'Breadth-First Search (BFS)' },
-                      { value: 'dfs', label: 'Depth-First Search (DFS - Demo)' },
-                      { value: 'greedy', label: 'Greedy Best-First' },
-                    ]
-              }
+              options={[
+                { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra (All Streets Start + End)' },
+                { value: 'bidirectional_bfs', label: 'Bidirectional BFS (All Streets Unweighted)' },
+                { value: 'bidirectional_astar', label: 'Bidirectional A* (Directed Start + End)' },
+                { value: 'dijkstra', label: "Dijkstra's Algorithm (Full Flood from Start)" },
+                { value: 'astar', label: 'A* Search (Heuristic Directed)' },
+                { value: 'weighted_astar', label: 'Weighted A* (Bounded 1.5x)' },
+                { value: 'greedy', label: 'Greedy Best-First (Narrow)' },
+                { value: 'bfs', label: 'Breadth-First Search (BFS)' },
+                { value: 'dfs', label: 'Depth-First Search (DFS - Wandering)' },
+              ]}
             />
 
-            {/* In Road Network mode: Cost mode & Compare mode */}
-            {isRoadMode && (
-              <div className="space-y-3 pt-1">
+            {/* Road Network Controls: Travel profile, Cost mode & Compare mode */}
+            <div className="space-y-3 pt-1">
+                <div>
+                  <label className="text-xs font-medium text-fg block mb-1.5">
+                    Travel profile
+                  </label>
+                  <SegmentedControl<TravelProfile>
+                    size="sm"
+                    value={travelProfile}
+                    onChange={(val) => setTravelProfile(val)}
+                    options={[
+                      { value: 'driving', label: 'Drive' },
+                      { value: 'cycling', label: 'Bike' },
+                      { value: 'walking', label: 'Walk' },
+                    ]}
+                  />
+                </div>
+
                 <div>
                   <label className="text-xs font-medium text-fg block mb-1.5">
                     Optimization target
@@ -394,6 +348,12 @@ export function Sidebar() {
                     ]}
                   />
                 </div>
+
+                {!getAlgorithmCapability(algorithm).supportsWeights && (
+                  <p className="text-[11px] text-warning bg-warning-bg border border-warning/20 rounded px-2 py-1.5 leading-snug">
+                    {getAlgorithmCapability(algorithm).limitations}
+                  </p>
+                )}
 
                 <div className="pt-1 border-t border-line space-y-2">
                   <Toggle
@@ -412,9 +372,16 @@ export function Sidebar() {
                           setCompareAlgorithm(e.target.value as GraphAlgorithmId)
                         }
                         options={[
+                          { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra (All Streets)' },
+                          { value: 'bidirectional_astar', label: 'Bidirectional A* (Start + End)' },
                           { value: 'dijkstra', label: "Dijkstra's (Omnidirectional)" },
                           { value: 'astar', label: 'A* (Heuristic Directed)' },
+                          { value: 'weighted_astar', label: 'Weighted A* (1.5x)' },
+                          { value: 'yens_k_shortest', label: "Yen's K-Shortest (Top 3)" },
+                          { value: 'lpa_star', label: 'LPA* (Incremental Optimal)' },
+                          { value: 'd_star_lite', label: 'D* Lite (Backward Optimal)' },
                           { value: 'greedy', label: 'Greedy Best-First' },
+                          { value: 'bidirectional_bfs', label: 'Bidirectional BFS' },
                           { value: 'bfs', label: 'BFS (Breadth-First)' },
                           { value: 'dfs', label: 'DFS (Depth-First)' },
                         ]}
@@ -423,56 +390,12 @@ export function Sidebar() {
                   )}
                 </div>
               </div>
-            )}
-
-            {/* In Grid mode: diagonal toggle and heuristic selection */}
-            {!isRoadMode && (
-              <div className="border border-line rounded-md overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setOptionsOpen(!optionsOpen)}
-                  className="w-full px-3 py-2 text-xs text-fg-muted hover:text-fg bg-surface-2 flex items-center justify-between transition-colors"
-                >
-                  <span>Options</span>
-                  {optionsOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                </button>
-
-                {optionsOpen && (
-                  <div className="p-3 space-y-3 border-t border-line bg-surface">
-                    <Toggle
-                      label="Allow diagonal moves"
-                      description="8-directional grid expansion"
-                      checked={algorithmOptions.allowDiagonal}
-                      onChange={(checked) => setAlgorithmOptions({ allowDiagonal: checked })}
-                    />
-
-                    {(algorithm === 'astar' || algorithm === 'greedy') && (
-                      <Select
-                        label="Heuristic"
-                        value={algorithmOptions.heuristic ?? 'euclidean'}
-                        onChange={(e) =>
-                          setAlgorithmOptions({
-                            heuristic: e.target.value as 'manhattan' | 'euclidean' | 'octile',
-                          })
-                        }
-                        options={[
-                          { value: 'euclidean', label: 'Euclidean distance' },
-                          { value: 'manhattan', label: 'Manhattan distance' },
-                          { value: 'octile', label: 'Octile distance' },
-                        ]}
-                      />
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
           </div>
         </Card>
 
         {/* Card 4: Playback & Action */}
         <Card title="4. Execution & Speed">
           <div className="space-y-4">
-            {isRoadMode ? (
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-fg">Exploration speed</span>
@@ -491,49 +414,59 @@ export function Sidebar() {
 
                 {!isAutoSpeed && (
                   <Slider
-                    label="Events per frame"
+                    label="Streets per frame"
                     unit="roads/f"
                     min={1}
-                    max={1500}
-                    step={10}
+                    max={150}
+                    step={1}
                     value={eventsPerFrame}
                     onChange={setEventsPerFrame}
                   />
                 )}
+
+                <div className="pt-1">
+                  <label className="text-xs font-medium text-fg block mb-1.5">
+                    Event recording
+                  </label>
+                  <SegmentedControl<RecordingLevel>
+                    size="sm"
+                    value={recordingLevel}
+                    onChange={setRecordingLevel}
+                    options={[
+                      { value: 'full', label: 'Full' },
+                      { value: 'compact', label: 'Compact' },
+                      { value: 'none', label: 'None' },
+                    ]}
+                  />
+                </div>
               </div>
-            ) : (
-              <Slider
-                label="Speed"
-                unit="steps/frame"
-                min={1}
-                max={1000}
-                step={10}
-                value={speed}
-                onChange={setSpeed}
-              />
-            )}
 
             <Button
               variant="primary"
               fullWidth
-              leadingIcon={isBusy ? <Spinner size={16} /> : <Play size={16} />}
-              disabled={isBusy || status === 'running'}
-              onClick={isRoadMode ? handleRunRoadGraphSearch : handleRunGridAlgorithm}
+              leadingIcon={isBusy || jobLifecycle === 'computing' ? <Spinner size={16} /> : <Play size={16} />}
+              disabled={isBusy || jobLifecycle === 'computing' || status === 'running'}
+              onClick={handleRunRoadGraphSearch}
             >
               {isBusy
                 ? 'Processing roads...'
+                : jobLifecycle === 'computing'
+                ? 'Computing in worker...'
                 : status === 'running'
                 ? 'Simulating...'
-                : isRoadMode
-                ? 'Run road exploration'
-                : 'Run grid algorithm'}
+                : 'Run road exploration'}
             </Button>
+
+            {jobLifecycle === 'computing' && (
+              <Button variant="ghost" fullWidth onClick={cancelComputation}>
+                Cancel computation
+              </Button>
+            )}
           </div>
         </Card>
 
         {/* Card 5: Statistics Panel */}
         <Card title="5. Statistics" description="Real-time execution metrics">
-          {isRoadMode ? (
             <div className="space-y-3">
               {/* Main metrics grid */}
               <div className="grid grid-cols-2 gap-2 text-xs">
@@ -757,95 +690,46 @@ export function Sidebar() {
                 </div>
               )}
             </div>
-          ) : (
-            <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="p-2.5 rounded-md border border-line bg-surface-2 flex flex-col">
-                  <span className="text-fg-subtle">Nodes visited</span>
-                  <span className="text-lg font-mono font-medium tabular-nums text-fg mt-0.5">
-                    {simulationResult
-                      ? (status === 'completed'
-                          ? simulationResult.visitedCount.toLocaleString()
-                          : Math.min(currentStep, simulationResult.visitedCount).toLocaleString())
-                      : 0}
-                  </span>
-                </div>
-
-                <div className="p-2.5 rounded-md border border-line bg-surface-2 flex flex-col">
-                  <span className="text-fg-subtle">Path length</span>
-                  <span className="text-lg font-mono font-medium tabular-nums text-fg mt-0.5">
-                    {simulationResult ? simulationResult.pathLength : 0}{' '}
-                    <span className="text-xs font-sans text-fg-subtle">cells</span>
-                  </span>
-                </div>
-
-                <div className="p-2.5 rounded-md border border-line bg-surface-2 flex flex-col">
-                  <span className="text-fg-subtle">Real distance</span>
-                  <span className="text-lg font-mono font-medium tabular-nums text-fg mt-0.5">
-                    {simulationResult && simulationResult.realDistanceKm > 0
-                      ? simulationResult.realDistanceKm >= 1
-                        ? `${simulationResult.realDistanceKm.toFixed(2)} km`
-                        : `${Math.round(simulationResult.realDistanceKm * 1000)} m`
-                      : '0 m'}
-                  </span>
-                </div>
-
-                <div className="p-2.5 rounded-md border border-line bg-surface-2 flex flex-col">
-                  <span className="text-fg-subtle">Simulation time</span>
-                  <span className="text-lg font-mono font-medium tabular-nums text-fg mt-0.5">
-                    {(elapsedTimeMs / 1000).toFixed(2)}{' '}
-                    <span className="text-xs font-sans text-fg-subtle">s</span>
-                  </span>
-                  <span className="text-[10px] text-fg-muted font-mono mt-0.5">
-                    Compute: {simulationResult ? simulationResult.runtimeMs.toFixed(1) : '0.0'} ms
-                  </span>
-                </div>
-              </div>
-
-              {simulationResult && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between p-2 rounded-md bg-surface border border-line text-xs">
-                    <span className="text-fg-muted">Result</span>
-                    {simulationResult.path.length > 0 ? (
-                      <Badge variant="success">Path found</Badge>
-                    ) : (
-                      <Badge variant="danger">No path found</Badge>
-                    )}
-                  </div>
-
-                  {simulationResult.path.length > 0 && finalPath && (
-                    <div className="p-2 rounded-md bg-surface-2 border border-line space-y-2 text-xs">
-                      <div className="flex items-center justify-between text-fg-muted">
-                        <span>Route cells:</span>
-                        <span className="font-mono font-medium text-fg">{simulationResult.pathLength}</span>
-                      </div>
-                      <div className="pt-1.5 border-t border-line">
-                        <Toggle
-                          label="Show final path"
-                          description="Toggle route overlay to compare with explored area"
-                          checked={showFinalPath}
-                          onChange={setShowFinalPath}
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  {simulationResult.path.length === 0 && (
-                    <div className="p-2.5 rounded-md border border-danger/20 bg-danger/10 text-xs text-danger space-y-1">
-                      <div className="font-semibold flex items-center gap-1">
-                        <AlertCircle size={13} />
-                        <span>No path found</span>
-                      </div>
-                      <p className="text-[11px] leading-relaxed text-fg-muted">
-                        {noPathFoundReason || 'Start or destination is blocked or in disconnected areas.'}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
         </Card>
+        {/* Card 6: Graph & Node Inspector (Road mode) */}
+        {roadGraph && (
+          <Card
+            title="6. Network inspector"
+            description={`${roadGraph.nodeCount.toLocaleString()} nodes · ${roadGraph.edgeCount.toLocaleString()} edges · ${roadGraph.componentCount} component${roadGraph.componentCount === 1 ? '' : 's'}`}
+          >
+            {inspectedNode || inspectedEdge ? (
+              <div className="space-y-2 text-[11px]">
+                {inspectedNode && (
+                  <div className="p-2 rounded bg-surface-2 border border-line space-y-1">
+                    <div className="font-semibold text-fg">
+                      Node #{inspectedNode.nodeId} (OSM {inspectedNode.osmNodeId > 0 ? inspectedNode.osmNodeId : 'synthetic'})
+                    </div>
+                    <div className="text-fg-muted font-mono">
+                      Component {inspectedNode.componentId} ({inspectedNode.componentSize} nodes) · Deg {inspectedNode.inDegree}↗/{inspectedNode.outDegree}↘
+                    </div>
+                  </div>
+                )}
+                {inspectedEdge && (
+                  <div className="p-2 rounded bg-surface-2 border border-line space-y-1">
+                    <div className="font-semibold text-fg truncate">
+                      {inspectedEdge.name || `Way #${inspectedEdge.wayId}`} ({inspectedEdge.highwayType})
+                    </div>
+                    <div className="text-fg-muted font-mono">
+                      {Math.round(inspectedEdge.lengthMeters)}m · {inspectedEdge.speedKmh} km/h
+                      {inspectedEdge.oneway ? ' · One-way' : ''}
+                      {inspectedEdge.bridge ? ' · Bridge' : ''}
+                      {inspectedEdge.tunnel ? ' · Tunnel' : ''}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-[11px] text-fg-subtle">
+                Click on the road network to inspect intersection and street metadata.
+              </p>
+            )}
+          </Card>
+        )}
       </div>
     </aside>
   );
