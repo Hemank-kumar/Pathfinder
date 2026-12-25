@@ -10,6 +10,8 @@ import {
   projectGraphEdges,
   drawBaseRoadNetwork,
   drawBatchedEdges,
+  drawPartialProjectedEdge,
+  drawJunctionPulse,
   drawNodeMarker,
 } from '@/lib/viz/explorationRenderer';
 import { drawRoadFinalPath } from '@/lib/viz/drawFinalPath';
@@ -22,7 +24,15 @@ interface RoadExplorationCanvasProps {
   isSecondary?: boolean;
 }
 
-const FRONTIER_WINDOW = 25;
+interface JunctionPulse {
+  nodeId: number;
+  startedAt: number;
+}
+
+const FRONTIER_WINDOW = 50;
+const FRONTIER_REVEAL_MS = 160;
+const PULSE_DURATION_MS = 600;
+const MAX_ACTIVE_PULSES = 160;
 
 export function RoadExplorationCanvas({
   customRun,
@@ -68,11 +78,16 @@ export function RoadExplorationCanvas({
 
   // Internal projection and render tracking (refs avoid listener rebinds at 60 Hz)
   const projectedRef = useRef<ProjectedGeometry | null>(null);
-  const lastDrawnIndexRef = useRef<number>(0);
-  const lastFrontierRangeRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
+  const lastProcessedIndexRef = useRef<number>(0);
   const playbackIndexRef = useRef<number>(playbackIndex);
+  const isPlayingRef = useRef<boolean>(isPlaying);
   const pathRevealProgressRef = useRef<number>(pathRevealProgress);
   const isCompletedRef = useRef<boolean>(isCompleted);
+
+  const eventStartTimesRef = useRef<Map<number, number>>(new Map());
+  const seenPulseNodesRef = useRef<Set<number>>(new Set());
+  const activePulsesRef = useRef<JunctionPulse[]>([]);
+  const fxRafRef = useRef<number | null>(null);
 
   const revealAnimRef = useRef<number | null>(null);
   const revealTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -83,6 +98,10 @@ export function RoadExplorationCanvas({
   useEffect(() => {
     playbackIndexRef.current = playbackIndex;
   }, [playbackIndex]);
+
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
 
   useEffect(() => {
     pathRevealProgressRef.current = pathRevealProgress;
@@ -97,8 +116,14 @@ export function RoadExplorationCanvas({
     if (revealedRunRef.current !== run) {
       revealedRunRef.current = null;
       isRevealingRef.current = false;
-      lastDrawnIndexRef.current = 0;
-      lastFrontierRangeRef.current = { start: 0, end: 0 };
+      lastProcessedIndexRef.current = 0;
+      eventStartTimesRef.current.clear();
+      seenPulseNodesRef.current.clear();
+      activePulsesRef.current = [];
+      if (fxRafRef.current) {
+        cancelAnimationFrame(fxRafRef.current);
+        fxRafRef.current = null;
+      }
       if (revealTimerRef.current) {
         clearTimeout(revealTimerRef.current);
         revealTimerRef.current = null;
@@ -180,19 +205,20 @@ export function RoadExplorationCanvas({
     [roadGraph, map, startNodeId, endNodeId, startCoord, endCoord]
   );
 
-  // Full canvas redraw up to a specific event index
+  // Full canvas redraw up to a specific event index (checkpoints capture ONLY complete edges)
   const fullRedraw = useCallback(
-    (upToIndex: number, pathProgress: number = 0) => {
+    (upToIndex: number, pathProgress: number = 0): boolean => {
       const canvas = canvasRef.current;
-      if (!canvas || !roadGraph) return;
+      if (!canvas || !roadGraph) return false;
 
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) return false;
 
       const dpr = window.devicePixelRatio || 1;
       const colors = getCanvasThemeColors();
       const viewport = { width: canvas.width, height: canvas.height };
       const zoom = map.getZoom();
+      const now = performance.now();
 
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -200,56 +226,120 @@ export function RoadExplorationCanvas({
         recomputeProjection();
       }
       const projected = projectedRef.current;
-      if (!projected) return;
+      if (!projected) return false;
 
       const cpKey = `${canvas.width}x${canvas.height}|${darkMode}|${colorBlindPalette}|${zoom}`;
       const cpMgr = checkpointMgrRef.current;
       cpMgr?.syncContextKey(cpKey);
 
-      const nearestCp = run && upToIndex > 0 ? cpMgr?.findNearestBefore(upToIndex) : null;
+      const count = run && upToIndex > 0 ? Math.min(upToIndex, run.edgeIds.length) : 0;
+      const isAtEnd = run ? count >= run.edgeIds.length : false;
+      const frontierStart = isAtEnd ? count : Math.max(0, count - FRONTIER_WINDOW);
+
+      // Restore nearest checkpoint strictly at or before settled frontierStart (never partial edges)
+      const nearestCp = run && frontierStart > 0 ? cpMgr?.findNearestBefore(frontierStart) : null;
 
       if (nearestCp) {
         ctx.drawImage(nearestCp.canvas, 0, 0);
-        const startIdx = nearestCp.index;
-        const count = Math.min(upToIndex, run!.edgeIds.length);
-        const isAtEnd = count >= run!.edgeIds.length;
-        const frontierStart = isAtEnd ? count : Math.max(0, count - FRONTIER_WINDOW);
-
-        if (frontierStart > startIdx) {
-          drawBatchedEdges(ctx, run!.edgeIds, startIdx, frontierStart, projected, colors.visited, 1.8, dpr, viewport);
-        }
-        if (!isAtEnd && count > frontierStart) {
-          drawBatchedEdges(ctx, run!.edgeIds, frontierStart, count, projected, colors.frontier, 2.5, dpr, viewport);
-          lastFrontierRangeRef.current = { start: frontierStart, end: count };
-        } else {
-          lastFrontierRangeRef.current = { start: count, end: count };
+        if (frontierStart > nearestCp.index) {
+          drawBatchedEdges(
+            ctx,
+            run!.edgeIds,
+            nearestCp.index,
+            frontierStart,
+            projected,
+            colors.visited,
+            1.8,
+            dpr,
+            viewport
+          );
         }
       } else {
-        // 1. Base faint road network (viewport culled)
         drawBaseRoadNetwork(ctx, roadGraph, projected, colors.road, dpr, viewport, zoom);
-
-        // 2. Explored edges up to upToIndex
-        if (run && upToIndex > 0) {
-          const count = Math.min(upToIndex, run.edgeIds.length);
-          const isAtEnd = count >= run.edgeIds.length;
-          const frontierStart = isAtEnd ? count : Math.max(0, count - FRONTIER_WINDOW);
-
-          if (frontierStart > 0) {
-            drawBatchedEdges(ctx, run.edgeIds, 0, frontierStart, projected, colors.visited, 1.8, dpr, viewport);
-          }
-
-          if (!isAtEnd && count > frontierStart) {
-            drawBatchedEdges(ctx, run.edgeIds, frontierStart, count, projected, colors.frontier, 2.5, dpr, viewport);
-            lastFrontierRangeRef.current = { start: frontierStart, end: count };
-          } else {
-            lastFrontierRangeRef.current = { start: count, end: count };
-          }
-        } else {
-          lastFrontierRangeRef.current = { start: 0, end: 0 };
+        if (run && frontierStart > 0) {
+          drawBatchedEdges(
+            ctx,
+            run.edgeIds,
+            0,
+            frontierStart,
+            projected,
+            colors.visited,
+            1.8,
+            dpr,
+            viewport
+          );
         }
       }
 
-      // 3. Final path if revealed
+      // Capture checkpoint ONLY on clean settled canvas state (before partial frontier & pulses)
+      if (run && !isAtEnd && frontierStart > 0) {
+        cpMgr?.maybeCapture(canvas, frontierStart);
+      }
+
+      // Draw active frontier window with progressive polyline interpolation
+      let hasActivePartials = false;
+      if (run && !isAtEnd && count > frontierStart) {
+        for (let idx = frontierStart; idx < count; idx++) {
+          const eid = run.edgeIds[idx];
+          const baseFrac = run.edgeFractions ? run.edgeFractions[idx] : 1.0;
+          let animFrac = 1.0;
+
+          if (isPlayingRef.current) {
+            const startedAt = eventStartTimesRef.current.get(idx);
+            if (startedAt !== undefined) {
+              animFrac = Math.min(1.0, Math.max(0.08, (now - startedAt) / FRONTIER_REVEAL_MS));
+              if (animFrac < 0.999) hasActivePartials = true;
+            }
+          } else {
+            const windowSpan = Math.max(1, count - frontierStart);
+            const relPos = (idx - frontierStart + 1) / windowSpan;
+            animFrac = Math.max(0.25, 1.0 - (relPos - 0.1) * 0.45);
+          }
+
+          const effectiveFrac = Math.min(1.0, Math.max(0.08, baseFrac * animFrac));
+          const fromNode = run.fromNodes[idx];
+          const reverse =
+            fromNode >= 0 &&
+            roadGraph.edgeFrom[eid] !== fromNode &&
+            roadGraph.edgeTo[eid] === fromNode;
+
+          drawPartialProjectedEdge(
+            ctx,
+            eid,
+            effectiveFrac,
+            projected,
+            colors.frontier,
+            2.5,
+            dpr,
+            viewport,
+            reverse
+          );
+        }
+      }
+
+      // Draw expanding junction pulses (radius 3 -> 10px, alpha 0.8 -> 0, ~600ms)
+      let hasActivePulses = false;
+      if (activePulsesRef.current.length > 0) {
+        const surviving: JunctionPulse[] = [];
+        for (let i = 0; i < activePulsesRef.current.length; i++) {
+          const pulse = activePulsesRef.current[i];
+          const elapsed = now - pulse.startedAt;
+          if (elapsed < PULSE_DURATION_MS && pulse.nodeId < roadGraph.nodeCount) {
+            const t = Math.max(0, elapsed / PULSE_DURATION_MS);
+            const radius = 3 + 7 * t;
+            const alpha = 0.8 * (1 - t);
+            const pt = map.latLngToContainerPoint(
+              L.latLng(roadGraph.nodeLats[pulse.nodeId], roadGraph.nodeLngs[pulse.nodeId])
+            );
+            drawJunctionPulse(ctx, pt.x, pt.y, radius, alpha, colors.frontier, dpr);
+            surviving.push(pulse);
+            hasActivePulses = true;
+          }
+        }
+        activePulsesRef.current = surviving;
+      }
+
+      // Final path overlay (skipped gracefully when pathEdges is empty, e.g. Full Network Sweep)
       const effectivePathProgress =
         pathProgress > 0
           ? pathProgress
@@ -266,10 +356,9 @@ export function RoadExplorationCanvas({
         });
       }
 
-      // 4. Start and End node markers on top
+      // Start and End node markers on top
       drawMarkers(ctx, dpr);
-
-      lastDrawnIndexRef.current = upToIndex;
+      return hasActivePartials || hasActivePulses;
     },
     [roadGraph, run, map, darkMode, colorBlindPalette, recomputeProjection, showFinalPath, drawMarkers]
   );
@@ -349,87 +438,100 @@ export function RoadExplorationCanvas({
     fullRedraw(playbackIndexRef.current, pathRevealProgressRef.current);
   }, [darkMode, colorBlindPalette, showFinalPath, fullRedraw]);
 
-  // Incremental exploration drawing loop
+  // Exploration & junction pulse rendering loop
   useEffect(() => {
-    if (!run) {
+    if (!run || !roadGraph) {
       fullRedraw(0, 0);
       return;
     }
 
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    const curr = Math.min(playbackIndex, run.edgeIds.length);
+    const prev = lastProcessedIndexRef.current;
 
-    const dpr = window.devicePixelRatio || 1;
-    const colors = getCanvasThemeColors();
-
-    if (playbackIndex < lastDrawnIndexRef.current || playbackIndex === 0) {
-      fullRedraw(playbackIndex, pathRevealProgressRef.current);
-      return;
-    }
-
-    if (playbackIndex > lastDrawnIndexRef.current) {
-      const projected = projectedRef.current;
-      if (!projected) {
-        fullRedraw(playbackIndex, pathRevealProgressRef.current);
-        return;
+    if (curr === 0) {
+      eventStartTimesRef.current.clear();
+      seenPulseNodesRef.current.clear();
+      activePulsesRef.current = [];
+    } else if (curr < prev) {
+      // Backward scrub: trim future timestamps cleanly
+      for (const k of eventStartTimesRef.current.keys()) {
+        if (k >= curr) eventStartTimesRef.current.delete(k);
       }
-
-      const prev = lastDrawnIndexRef.current;
-      const curr = Math.min(playbackIndex, run.edgeIds.length);
-      const isAtEnd = curr >= run.edgeIds.length;
-      const viewport = { width: canvas.width, height: canvas.height };
-      const cpMgr = checkpointMgrRef.current;
-      cpMgr?.syncContextKey(`${canvas.width}x${canvas.height}|${darkMode}|${colorBlindPalette}|${map.getZoom()}`);
-
-      // 1. Repaint previously highlighted frontier window into visited color
-      const prevFrontier = lastFrontierRangeRef.current;
-      if (prevFrontier.end > prevFrontier.start) {
-        drawBatchedEdges(
-          ctx,
-          run.edgeIds,
-          prevFrontier.start,
-          prevFrontier.end,
-          projected,
-          colors.visited,
-          1.8,
-          dpr,
-          viewport
-        );
-      }
-
-      // 2. Draw newly explored edges in visited color
-      if (curr > prev) {
-        drawBatchedEdges(ctx, run.edgeIds, prev, curr, projected, colors.visited, 1.8, dpr, viewport);
-      }
-
-      // Capture periodic replay checkpoint BEFORE drawing temporary amber frontier highlights
-      if (!isAtEnd) {
-        cpMgr?.maybeCapture(canvas, curr);
-      }
-
-      // 3. Highlight newest edges in frontier color while playback is in progress
-      if (!isAtEnd) {
-        const frontierStart = Math.max(0, curr - FRONTIER_WINDOW);
-        if (curr > frontierStart) {
-          drawBatchedEdges(ctx, run.edgeIds, frontierStart, curr, projected, colors.frontier, 2.5, dpr, viewport);
-          lastFrontierRangeRef.current = { start: frontierStart, end: curr };
+      activePulsesRef.current = [];
+    } else if (curr > prev) {
+      const now = performance.now();
+      const stampStart = Math.max(prev, curr - FRONTIER_WINDOW);
+      for (let i = stampStart; i < curr; i++) {
+        if (!eventStartTimesRef.current.has(i)) {
+          eventStartTimesRef.current.set(i, now);
         }
-      } else {
-        lastFrontierRangeRef.current = { start: curr, end: curr };
+      }
+      // Keep timestamp cache bounded to frontier + small margin
+      const pruneBefore = Math.max(0, curr - FRONTIER_WINDOW - 64);
+      for (const k of eventStartTimesRef.current.keys()) {
+        if (k < pruneBefore) eventStartTimesRef.current.delete(k);
       }
 
-      // Keep markers crisp above newly drawn edges
-      drawMarkers(ctx, dpr);
-      lastDrawnIndexRef.current = curr;
+      // Queue expanding junction pulses when a node is first settled / expanded from
+      for (let i = Math.max(0, prev); i < curr; i++) {
+        const fromNode = run.fromNodes[i];
+        if (
+          fromNode >= 0 &&
+          fromNode < roadGraph.nodeCount &&
+          !seenPulseNodesRef.current.has(fromNode)
+        ) {
+          seenPulseNodesRef.current.add(fromNode);
+          activePulsesRef.current.push({ nodeId: fromNode, startedAt: now });
+          if (activePulsesRef.current.length > MAX_ACTIVE_PULSES) {
+            activePulsesRef.current.shift();
+          }
+        }
+      }
     }
-  }, [playbackIndex, run, fullRedraw, drawMarkers, darkMode, colorBlindPalette, map]);
+
+    lastProcessedIndexRef.current = curr;
+
+    const needsMoreFx = fullRedraw(curr, pathRevealProgressRef.current);
+
+    if (needsMoreFx && !fxRafRef.current) {
+      const stepFx = () => {
+        fxRafRef.current = null;
+        const stillNeeds = fullRedraw(
+          playbackIndexRef.current,
+          pathRevealProgressRef.current
+        );
+        if (stillNeeds) {
+          fxRafRef.current = requestAnimationFrame(stepFx);
+        }
+      };
+      fxRafRef.current = requestAnimationFrame(stepFx);
+    }
+  }, [playbackIndex, run, roadGraph, isPlaying, fullRedraw]);
+
+  // Cleanup FX animation frame on unmount
+  useEffect(() => {
+    return () => {
+      if (fxRafRef.current) {
+        cancelAnimationFrame(fxRafRef.current);
+        fxRafRef.current = null;
+      }
+    };
+  }, []);
 
   // Final path reveal animation when this specific run finishes exploration
   useEffect(() => {
     if (!run || !run.found || playbackIndex < run.edgeIds.length) return;
     if (pathRevealProgress >= 1.0 || isRevealingRef.current || revealedRunRef.current === run) {
+      return;
+    }
+
+    // Full-network sweep completes with found=true and empty pathEdges (no final-path reveal)
+    if (run.pathEdges.length === 0) {
+      revealedRunRef.current = run;
+      setPathRevealProgress(1.0);
+      if (!isSecondary) {
+        useSimStore.getState().setFinalPathProgress(1.0);
+      }
       return;
     }
 

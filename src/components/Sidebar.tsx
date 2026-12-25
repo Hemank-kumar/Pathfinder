@@ -1,10 +1,16 @@
 'use client';
 
-import React from 'react';
+import React, { useMemo } from 'react';
 import Link from 'next/link';
 import { useSimStore } from '@/store/useSimStore';
 import { RecordingLevel, TravelProfile } from '@/domain/types';
 import { getAlgorithmCapability } from '@/domain/routing/registry';
+import {
+  evaluatePostBoxLoad,
+  isCoordInsideBounds,
+} from '@/domain/routing/boxOrchestration';
+import { generateTurnByTurnInstructions } from '@/domain/routing/turnByTurn';
+import { HIGHWAY_TYPES } from '@/lib/data/buildGraph';
 import { AlgorithmId } from '@/lib/algorithms/types';
 import { GraphAlgorithmId } from '@/lib/algorithms/graphVersions';
 import { createBBoxFromCenter } from '@/lib/data/geo';
@@ -43,6 +49,11 @@ export function Sidebar() {
   const setCostMode = useSimStore((s) => s.setCostMode);
   const travelProfile = useSimStore((s) => s.travelProfile);
   const setTravelProfile = useSimStore((s) => s.setTravelProfile);
+  const fullSweepMode = useSimStore((s) => s.fullSweepMode);
+  const setFullSweepMode = useSimStore((s) => s.setFullSweepMode);
+  const fullSweepVariant = useSimStore((s) => s.fullSweepVariant);
+  const setFullSweepVariant = useSimStore((s) => s.setFullSweepVariant);
+  const sweepAutoCompactNote = useSimStore((s) => s.sweepAutoCompactNote);
   const recordingLevel = useSimStore((s) => s.recordingLevel);
   const setRecordingLevel = useSimStore((s) => s.setRecordingLevel);
   const jobLifecycle = useSimStore((s) => s.jobLifecycle);
@@ -80,6 +91,17 @@ export function Sidebar() {
 
   const errorMessage = useSimStore((s) => s.errorMessage);
   const setErrorMessage = useSimStore((s) => s.setErrorMessage);
+  const setToastMessage = useSimStore((s) => s.setToastMessage);
+  const streetExplorationOnly = useSimStore((s) => s.streetExplorationOnly);
+  const setStreetExplorationOnly = useSimStore((s) => s.setStreetExplorationOnly);
+  const loadStage = useSimStore((s) => s.loadStage);
+  const loadStageDetail = useSimStore((s) => s.loadStageDetail);
+  const retryLastRoadFetch = useSimStore((s) => s.retryLastRoadFetch);
+  const snapEndpointsIntoBox = useSimStore((s) => s.snapEndpointsIntoBox);
+  const exploreCurrentBox = useSimStore((s) => s.exploreCurrentBox);
+  const compareOnCurrentBox = useSimStore((s) => s.compareOnCurrentBox);
+  const startNodeId = useSimStore((s) => s.startNodeId);
+  const endNodeId = useSimStore((s) => s.endNodeId);
 
   const finalPath = useSimStore((s) => s.finalPath);
   const showFinalPath = useSimStore((s) => s.showFinalPath);
@@ -90,17 +112,44 @@ export function Sidebar() {
   const getStepHint = () => {
     if (isDrawingBox) return 'Drag a rectangle (or click 2 opposite corners)';
     if (!startCoord) return 'Click anywhere on map to place Start (or draw box)';
-    if (!endCoord) return 'Click anywhere on map to place Destination';
-    if (!bounds) return 'Press Run to auto-load streets for Start & Destination';
+    if (!fullSweepMode && !endCoord) return 'Click anywhere on map to place Destination';
+    if (!bounds) {
+      return fullSweepMode
+        ? 'Press Run to sweep streets around Start'
+        : 'Press Run to auto-load streets for Start & Destination';
+    }
     if (status !== 'running' && status !== 'completed') return 'Choose an algorithm and press Run';
-    if (status === 'running') return 'Exploring streets from Start & End...';
-    return 'Search complete. Shortest street route visualized.';
+    if (status === 'running') {
+      return fullSweepMode
+        ? 'Sweeping every reachable street...'
+        : 'Exploring streets from Start & End...';
+    }
+    return fullSweepMode
+      ? 'Full-network sweep complete.'
+      : 'Search complete. Shortest street route visualized.';
   };
 
   const handleUseCurrentView = async () => {
     setIsDrawingBox(false);
     const bbox = createBBoxFromCenter({ lat: center[0], lng: center[1] }, 1000);
-    await fetchRoadsForBounds(bbox, { preserveEndpoints: Boolean(startCoord || endCoord) });
+    const hadEndpoints = Boolean(startCoord || endCoord);
+    const ok = await fetchRoadsForBounds(bbox, { preserveEndpoints: hadEndpoints });
+    const postState = useSimStore.getState();
+    const evalRes = evaluatePostBoxLoad({
+      fetchOk: ok,
+      graphNodeCount: postState.roadGraph?.nodeCount ?? 0,
+      startCoord: postState.startCoord,
+      endCoord: postState.endCoord,
+      startNodeId: postState.startNodeId,
+      endNodeId: postState.endNodeId,
+      bounds: postState.bounds,
+      fullSweepMode: postState.fullSweepMode,
+    });
+    if (evalRes.autoRun) {
+      postState.runGraphSearch();
+    } else if (evalRes.hint) {
+      setToastMessage(evalRes.hint);
+    }
   };
 
   const handleToggleDrawBox = () => {
@@ -110,10 +159,14 @@ export function Sidebar() {
     }
   };
 
-  // Run Road Graph Search (supports auto-loading corridor when Start & End are placed outside box)
+  // Run Road Graph Search (supports Full Network Sweep or Start -> End routing)
   const handleRunRoadGraphSearch = () => {
-    if (!startCoord || !endCoord) {
-      setErrorMessage('Please click the map to set both Start and Destination points.');
+    if (!startCoord || (!fullSweepMode && !endCoord)) {
+      setErrorMessage(
+        fullSweepMode
+          ? 'Please click the map to set a Start point for Full Network Sweep.'
+          : 'Please click the map to set both Start and Destination points.'
+      );
       return;
     }
     setErrorMessage(null);
@@ -121,6 +174,75 @@ export function Sidebar() {
   };
 
   const isBusy = status === 'loading_roads' || status === 'rasterizing';
+
+  const hasOutsideEndpoint =
+    Boolean(bounds) &&
+    ((startCoord !== null && !isCoordInsideBounds(startCoord, bounds)) ||
+      (!fullSweepMode && endCoord !== null && !isCoordInsideBounds(endCoord, bounds)));
+
+  const runDisabledReason = (() => {
+    if (isBusy) return loadStageDetail || 'Fetching and building road graph…';
+    if (jobLifecycle === 'computing') return 'Computing path in Web Worker…';
+    if (status === 'running') return 'Simulation playback running…';
+    if (!startCoord) return 'Place a Start point on the map to run.';
+    if (!fullSweepMode && !endCoord) return 'Place a Destination point on the map to run.';
+    if (bounds && hasOutsideEndpoint) {
+      return 'Endpoint(s) sit outside loaded box — snap into box or Run to auto-expand.';
+    }
+    return null;
+  })();
+
+  const explorationFeed = useMemo(() => {
+    if (!roadGraph || !graphRun || graphRun.edgeIds.length === 0) return null;
+    const totalEvents = graphRun.edgeIds.length;
+    const activeCount = Math.min(playbackIndex, totalEvents);
+    const totalGraphEdges = Math.max(1, roadGraph.edgeCount);
+    const pctGraph = Math.min(
+      100,
+      Math.round((Math.min(activeCount, graphRun.exploredEdgeCount) / totalGraphEdges) * 100)
+    );
+    const openFrontierSize =
+      status === 'completed' || activeCount >= totalEvents ? 0 : Math.min(50, activeCount);
+
+    const recentItems: Array<{
+      eventIdx: number;
+      edgeId: number;
+      name: string;
+      highway: string;
+      lengthMeters: number;
+    }> = [];
+    const seenEdgeIds = new Set<number>();
+    for (let i = activeCount - 1; i >= 0 && recentItems.length < 5; i--) {
+      const eid = graphRun.edgeIds[i];
+      if (eid < 0 || eid >= roadGraph.edgeCount || seenEdgeIds.has(eid)) continue;
+      seenEdgeIds.add(eid);
+      const hwCode = roadGraph.edgeHighwayCodes?.[eid] ?? 20;
+      const hwName = HIGHWAY_TYPES[hwCode] ?? 'road';
+      recentItems.push({
+        eventIdx: i,
+        edgeId: eid,
+        name: roadGraph.edgeNames?.[eid]?.trim() || 'Unnamed street',
+        highway: hwName.replace(/_/g, ' '),
+        lengthMeters: Math.round(roadGraph.edgeLengths[eid] ?? 0),
+      });
+    }
+
+    return {
+      activeCount,
+      totalEvents,
+      pctGraph,
+      openFrontierSize,
+      headItem: recentItems[0] ?? null,
+      recentItems,
+    };
+  }, [roadGraph, graphRun, playbackIndex, status]);
+
+  const turnInstructions = useMemo(() => {
+    if (!roadGraph || !finalPath || finalPath.kind !== 'road' || !graphRun?.found || finalPath.pathEdges.length === 0) {
+      return [];
+    }
+    return generateTurnByTurnInstructions(roadGraph, finalPath.pathEdges, travelProfile);
+  }, [roadGraph, finalPath, graphRun, travelProfile]);
 
   // Compare mode best value calculation helpers
   const comparePrimaryEdges = graphRun ? graphRun.exploredEdgeCount : 0;
@@ -137,14 +259,14 @@ export function Sidebar() {
       aria-label="Simulation controls and settings"
       className="w-80 h-full bg-surface border-l border-line flex flex-col shrink-0 select-none overflow-hidden"
     >
-      {/* Sidebar Header & Flow Step Hint */}
+      {/* Sidebar Header & Street Exploration Mode Guardrail */}
       <div className="px-4 py-3 border-b border-line shrink-0 space-y-2 bg-surface">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-fg-muted">
             <Route size={14} className="text-primary" />
             <span>Street Network</span>
           </div>
-          {bounds ? (
+          {bounds && roadGraph && !isBusy ? (
             <Badge variant="neutral" className="text-[10px] font-mono">
               Area ready
             </Badge>
@@ -158,6 +280,26 @@ export function Sidebar() {
           )}
         </div>
 
+        <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-surface-2 border border-line text-[11px]">
+          <span className="font-medium text-fg truncate" title="Routing on OSM road graph — not a grid.">
+            Routing on OSM road graph — not a grid
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={streetExplorationOnly}
+            aria-label="Street exploration mode"
+            onClick={() => setStreetExplorationOnly(!streetExplorationOnly)}
+            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border transition-colors shrink-0 ${
+              streetExplorationOnly
+                ? 'bg-primary text-primary-fg border-primary'
+                : 'bg-surface text-fg-muted border-line'
+            }`}
+          >
+            OSM Streets
+          </button>
+        </div>
+
         {/* Dynamic step hint text */}
         <div className="px-2.5 py-1.5 rounded-md bg-surface-2 border border-line text-xs font-medium text-fg flex items-center gap-2">
           <span className="w-1.5 h-1.5 rounded-full bg-primary shrink-0" />
@@ -167,29 +309,56 @@ export function Sidebar() {
 
       {/* Main Scrollable Panel Content */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
-        {/* Error notification banner */}
+        {/* Error notification banner with Retry & rate-limit hint */}
         {errorMessage && (
           <div
             role="alert"
-            className="p-3 bg-danger-bg border border-danger/30 rounded-md text-xs text-danger flex items-start gap-2.5"
+            className="p-3 bg-danger-bg border border-danger/30 rounded-md text-xs text-danger space-y-2"
           >
-            <AlertCircle size={16} className="shrink-0 mt-0.5" />
-            <div className="flex-1">
-              <span>{errorMessage}</span>
+            <div className="flex items-start gap-2">
+              <AlertCircle size={15} className="shrink-0 mt-0.5" />
+              <div className="flex-1 space-y-1">
+                <p className="leading-snug font-medium">{errorMessage}</p>
+                <p className="text-[11px] text-fg-muted leading-snug">
+                  Public Overpass/Nominatim APIs enforce rate limits — wait a moment or draw a smaller box.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                onClick={() => setErrorMessage(null)}
+                className="text-danger hover:opacity-75 text-xs font-bold"
+              >
+                ×
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => setErrorMessage(null)}
-              className="text-danger hover:opacity-75 text-xs font-bold"
-            >
-              ×
-            </button>
+            {(bounds || loadStage === 'error') && (
+              <div className="flex items-center gap-2 pt-1">
+                <Button
+                  variant="secondary"
+                  className="h-7 px-2.5 text-[11px]"
+                  onClick={() => void retryLastRoadFetch()}
+                >
+                  Retry road load
+                </Button>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Card 1: Area Selection */}
-        <Card title="1. Select city area" description="Optional box — or place pins anywhere">
+        {/* Card 1: Load Road Network */}
+        <Card
+          title="1. Load road network"
+          description={loadStageDetail || 'Fetch vector streets for view or custom box'}
+        >
           <div className="space-y-2">
+            {(isBusy || loadStage === 'ready') && loadStageDetail && (
+              <div className="flex items-center justify-between px-2 py-1 rounded bg-surface-2 border border-line text-[11px]">
+                <span className="text-fg-muted">Stage</span>
+                <span className="font-mono text-fg font-medium truncate ml-2">{loadStageDetail}</span>
+              </div>
+            )}
+
             <Button
               variant="secondary"
               fullWidth
@@ -207,7 +376,7 @@ export function Sidebar() {
               disabled={isBusy || status === 'running'}
               onClick={handleToggleDrawBox}
             >
-              {isDrawingBox ? 'Drag box or click 2 corners' : 'Draw custom rectangle'}
+              {isDrawingBox ? 'Drag box or click 2 corners (Esc cancels)' : 'Draw custom rectangle (B)'}
             </Button>
 
             {bounds && (
@@ -228,6 +397,15 @@ export function Sidebar() {
                 </Button>
               </div>
             )}
+
+            <Button
+              variant="primary"
+              fullWidth
+              disabled={isBusy || status === 'running'}
+              onClick={() => void exploreCurrentBox()}
+            >
+              Explore this box
+            </Button>
 
             {isBusy && (
               <Button
@@ -285,14 +463,33 @@ export function Sidebar() {
             </div>
 
             {(startCoord || endCoord) && (
-              <Button
-                variant="ghost"
-                fullWidth
-                disabled={status === 'running'}
-                onClick={resetSimulation}
-              >
-                Clear points
-              </Button>
+              <div className="space-y-1.5">
+                {hasOutsideEndpoint && (
+                  <div className="p-2 rounded bg-warning-bg border border-warning/25 text-[11px] text-warning space-y-1.5">
+                    <p className="leading-snug">
+                      One or more pins sit outside the loaded box bounds.
+                    </p>
+                    <Button
+                      variant="secondary"
+                      className="h-7 px-2.5 text-[11px]"
+                      fullWidth
+                      disabled={isBusy || status === 'running'}
+                      onClick={() => snapEndpointsIntoBox()}
+                    >
+                      Snap endpoints into box
+                    </Button>
+                  </div>
+                )}
+
+                <Button
+                  variant="ghost"
+                  fullWidth
+                  disabled={status === 'running'}
+                  onClick={resetSimulation}
+                >
+                  Clear points
+                </Button>
+              </div>
             )}
           </div>
         </Card>
@@ -300,22 +497,53 @@ export function Sidebar() {
         {/* Card 3: Algorithm & Mode Settings */}
         <Card title="3. Algorithm configuration">
           <div className="space-y-3">
-            <Select
-              label="Search algorithm"
-              value={algorithm}
-              onChange={(e) => setAlgorithm(e.target.value as AlgorithmId)}
-              options={[
-                { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra (All Streets Start + End)' },
-                { value: 'bidirectional_bfs', label: 'Bidirectional BFS (All Streets Unweighted)' },
-                { value: 'bidirectional_astar', label: 'Bidirectional A* (Directed Start + End)' },
-                { value: 'dijkstra', label: "Dijkstra's Algorithm (Full Flood from Start)" },
-                { value: 'astar', label: 'A* Search (Heuristic Directed)' },
-                { value: 'weighted_astar', label: 'Weighted A* (Bounded 1.5x)' },
-                { value: 'greedy', label: 'Greedy Best-First (Narrow)' },
-                { value: 'bfs', label: 'Breadth-First Search (BFS)' },
-                { value: 'dfs', label: 'Depth-First Search (DFS - Wandering)' },
-              ]}
-            />
+            {/* Part 3: Full Network Sweep Toggle */}
+            <div className="p-2.5 rounded-md bg-surface-2 border border-line space-y-2">
+              <Toggle
+                label="Full Network Sweep"
+                description="Explore every reachable street from Start"
+                checked={fullSweepMode}
+                onChange={setFullSweepMode}
+              />
+
+              {fullSweepMode && (
+                <div className="pt-1 border-t border-line space-y-1.5">
+                  <SegmentedControl<'full_bfs' | 'full_dfs'>
+                    size="sm"
+                    value={fullSweepVariant}
+                    onChange={setFullSweepVariant}
+                    options={[
+                      { value: 'full_bfs', label: 'BFS Wavefront' },
+                      { value: 'full_dfs', label: 'DFS Snake' },
+                    ]}
+                  />
+                  {sweepAutoCompactNote && (
+                    <p className="text-[11px] text-warning bg-warning-bg border border-warning/20 rounded px-2 py-1 leading-snug">
+                      {sweepAutoCompactNote}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {!fullSweepMode && (
+              <Select
+                label="Search algorithm"
+                value={algorithm}
+                onChange={(e) => setAlgorithm(e.target.value as AlgorithmId)}
+                options={[
+                  { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra (All Streets Start + End)' },
+                  { value: 'bidirectional_bfs', label: 'Bidirectional BFS (All Streets Unweighted)' },
+                  { value: 'bidirectional_astar', label: 'Bidirectional A* (Directed Start + End)' },
+                  { value: 'dijkstra', label: "Dijkstra's Algorithm (Full Flood from Start)" },
+                  { value: 'astar', label: 'A* Search (Heuristic Directed)' },
+                  { value: 'weighted_astar', label: 'Weighted A* (Bounded 1.5x)' },
+                  { value: 'greedy', label: 'Greedy Best-First (Narrow)' },
+                  { value: 'bfs', label: 'Breadth-First Search (BFS)' },
+                  { value: 'dfs', label: 'Depth-First Search (DFS - Wandering)' },
+                ]}
+              />
+            )}
 
             {/* Road Network Controls: Travel profile, Cost mode & Compare mode */}
             <div className="space-y-3 pt-1">
@@ -335,35 +563,38 @@ export function Sidebar() {
                   />
                 </div>
 
-                <div>
-                  <label className="text-xs font-medium text-fg block mb-1.5">
-                    Optimization target
-                  </label>
-                  <SegmentedControl
-                    value={costMode}
-                    onChange={(val) => setCostMode(val as 'shortest' | 'fastest')}
-                    options={[
-                      { value: 'shortest', label: 'Shortest (Distance)' },
-                      { value: 'fastest', label: 'Fastest (Speed limits)' },
-                    ]}
-                  />
-                </div>
+                {!fullSweepMode && (
+                  <div>
+                    <label className="text-xs font-medium text-fg block mb-1.5">
+                      Optimization target
+                    </label>
+                    <SegmentedControl
+                      value={costMode}
+                      onChange={(val) => setCostMode(val as 'shortest' | 'fastest')}
+                      options={[
+                        { value: 'shortest', label: 'Shortest (Distance)' },
+                        { value: 'fastest', label: 'Fastest (Speed limits)' },
+                      ]}
+                    />
+                  </div>
+                )}
 
-                {!getAlgorithmCapability(algorithm).supportsWeights && (
+                {!fullSweepMode && !getAlgorithmCapability(algorithm).supportsWeights && (
                   <p className="text-[11px] text-warning bg-warning-bg border border-warning/20 rounded px-2 py-1.5 leading-snug">
                     {getAlgorithmCapability(algorithm).limitations}
                   </p>
                 )}
 
-                <div className="pt-1 border-t border-line space-y-2">
-                  <Toggle
-                    label="Compare mode"
-                    description="Synchronized side-by-side maps"
-                    checked={compareMode}
-                    onChange={setCompareMode}
-                  />
+                {!fullSweepMode && (
+                  <div className="pt-1 border-t border-line space-y-2">
+                    <Toggle
+                      label="Compare mode"
+                      description="Synchronized side-by-side maps"
+                      checked={compareMode}
+                      onChange={setCompareMode}
+                    />
 
-                  {compareMode && (
+                  {!fullSweepMode && compareMode && (
                     <div className="pl-2 pt-1 border-l-2 border-primary space-y-1.5">
                       <Select
                         label="Compare against"
@@ -388,13 +619,14 @@ export function Sidebar() {
                       />
                     </div>
                   )}
-                </div>
+                  </div>
+                )}
               </div>
           </div>
         </Card>
 
-        {/* Card 4: Playback & Action */}
-        <Card title="4. Execution & Speed">
+        {/* Card 4: Run Exploration & Playback Speed */}
+        <Card title="4. Run search" description="Animate exploration on loaded street graph">
           <div className="space-y-4">
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -445,17 +677,43 @@ export function Sidebar() {
               variant="primary"
               fullWidth
               leadingIcon={isBusy || jobLifecycle === 'computing' ? <Spinner size={16} /> : <Play size={16} />}
-              disabled={isBusy || jobLifecycle === 'computing' || status === 'running'}
+              disabled={
+                isBusy ||
+                jobLifecycle === 'computing' ||
+                status === 'running' ||
+                !startCoord ||
+                (!fullSweepMode && !endCoord)
+              }
               onClick={handleRunRoadGraphSearch}
             >
               {isBusy
-                ? 'Processing roads...'
+                ? loadStageDetail || 'Loading road network…'
                 : jobLifecycle === 'computing'
-                ? 'Computing in worker...'
+                ? 'Computing in worker…'
                 : status === 'running'
-                ? 'Simulating...'
-                : 'Run road exploration'}
+                ? 'Simulating…'
+                : fullSweepMode
+                ? 'Run Full Network Sweep (R)'
+                : 'Run road exploration (R)'}
             </Button>
+
+            {runDisabledReason && (
+              <p className="text-[11px] text-fg-muted leading-snug text-center">
+                {runDisabledReason}
+              </p>
+            )}
+
+            {!fullSweepMode && bounds && startNodeId !== null && endNodeId !== null && (
+              <Button
+                variant="secondary"
+                fullWidth
+                leadingIcon={<Columns2 size={14} />}
+                disabled={isBusy || jobLifecycle === 'computing' || status === 'running'}
+                onClick={() => void compareOnCurrentBox()}
+              >
+                Compare algorithms on this box
+              </Button>
+            )}
 
             {jobLifecycle === 'computing' && (
               <Button variant="ghost" fullWidth onClick={cancelComputation}>
@@ -512,16 +770,74 @@ export function Sidebar() {
               </div>
 
               {/* Status Badge & Path details */}
+              {explorationFeed && (
+                <div className="p-2.5 rounded-md bg-surface-2 border border-line space-y-2 text-xs">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-fg">Exploration feed</span>
+                    <span className="font-mono text-fg-subtle">
+                      {explorationFeed.pctGraph}% of graph · Open: {explorationFeed.openFrontierSize}
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-surface-3 overflow-hidden">
+                    <div
+                      className="h-full bg-primary transition-all duration-100"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round((explorationFeed.activeCount / Math.max(1, explorationFeed.totalEvents)) * 100)
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  {explorationFeed.headItem && (
+                    <div className="text-[11px] text-fg leading-snug">
+                      <span className="text-fg-muted">Exploring: </span>
+                      <span className="font-medium capitalize">{explorationFeed.headItem.highway}</span>
+                      {' '}
+                      <span className="font-semibold">({explorationFeed.headItem.name})</span>
+                      {' · '}
+                      <span className="font-mono text-fg-subtle">{explorationFeed.headItem.lengthMeters}m</span>
+                    </div>
+                  )}
+                  <ul className="space-y-1 max-h-28 overflow-y-auto pt-1 border-t border-line">
+                    {explorationFeed.recentItems.map((item) => (
+                      <li
+                        key={`${item.eventIdx}-${item.edgeId}`}
+                        className="flex items-center justify-between text-[10px] text-fg-muted"
+                      >
+                        <span className="truncate pr-2">
+                          <span className="uppercase font-mono text-[9px] px-1 py-0.5 rounded bg-surface border border-line mr-1">
+                            {item.highway}
+                          </span>
+                          {item.name}
+                        </span>
+                        <span className="font-mono shrink-0">{item.lengthMeters}m</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               {graphRun && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between p-2 rounded-md bg-surface border border-line text-xs">
                     <span className="text-fg-muted">Result</span>
                     {graphRun.found ? (
-                      <Badge variant="success">Path found</Badge>
+                      graphRun.pathEdges.length === 0 ? (
+                        <Badge variant="success">Sweep complete</Badge>
+                      ) : (
+                        <Badge variant="success">Path found</Badge>
+                      )
                     ) : (
                       <Badge variant="danger">No path found</Badge>
                     )}
                   </div>
+
+                  {graphRun.found && graphRun.pathEdges.length === 0 && (
+                    <p className="text-[11px] text-fg-muted bg-surface-2 border border-line rounded p-2 leading-relaxed">
+                      Explored every reachable street in this connected street component.
+                    </p>
+                  )}
 
                   {graphRun.found && finalPath && (
                     <div className="p-2 rounded-md bg-surface-2 border border-line space-y-2 text-xs">
@@ -691,6 +1007,41 @@ export function Sidebar() {
               )}
             </div>
         </Card>
+
+        {/* Turn-by-Turn Directions Panel (when road finalPath has edges) */}
+        {turnInstructions.length > 0 && (
+          <Card
+            title="Turn-by-turn directions"
+            description={`${turnInstructions.length - 1} navigation segments`}
+          >
+            <ol className="space-y-1.5 max-h-56 overflow-y-auto pr-1 text-xs">
+              {turnInstructions.map((step) => (
+                <li
+                  key={`${step.index}-${step.maneuver}-${step.streetName}`}
+                  className="p-2 rounded bg-surface-2 border border-line flex items-start justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-fg leading-snug">{step.text}</div>
+                    {step.maneuver !== 'arrive' && (
+                      <div className="text-[10px] font-mono text-fg-subtle mt-0.5">
+                        {step.distanceMeters >= 1000
+                          ? `${(step.distanceMeters / 1000).toFixed(2)} km`
+                          : `${Math.max(1, Math.round(step.distanceMeters))} m`}
+                        {step.durationSeconds > 0
+                          ? ` · ~${Math.max(1, Math.round(step.durationSeconds))}s`
+                          : ''}
+                      </div>
+                    )}
+                  </div>
+                  <span className="text-[10px] font-mono text-fg-subtle shrink-0">
+                    #{step.index}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          </Card>
+        )}
+
         {/* Card 6: Graph & Node Inspector (Road mode) */}
         {roadGraph && (
           <Card

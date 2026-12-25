@@ -6,16 +6,8 @@ import { IconButton } from '@/components/ui';
 import { Play, Pause, SkipBack, SkipForward, RotateCcw } from 'lucide-react';
 
 export function TimelineBar() {
-  const viewMode = useSimStore((s) => s.viewMode);
-  const status = useSimStore((s) => s.status);
   const setStatus = useSimStore((s) => s.setStatus);
 
-  // Grid mode state
-  const currentStep = useSimStore((s) => s.currentStep);
-  const totalSteps = useSimStore((s) => s.totalSteps);
-  const setCurrentStep = useSimStore((s) => s.setCurrentStep);
-
-  // Road network mode state
   const graphRun = useSimStore((s) => s.graphRun);
   const compareRun = useSimStore((s) => s.compareRun);
   const compareMode = useSimStore((s) => s.compareMode);
@@ -32,110 +24,77 @@ export function TimelineBar() {
 
   const resetSimulation = useSimStore((s) => s.resetSimulation);
 
-  const isRoadMode = viewMode === 'road_network';
-  const isRunning = isRoadMode ? isPlaying : status === 'running';
-
   const primaryTotal = graphRun ? graphRun.edgeIds.length : 0;
   const compareTotal = compareMode && compareRun ? compareRun.edgeIds.length : 0;
-  const maxRoadTotal = Math.max(primaryTotal, compareTotal);
+  const totalCount = Math.max(primaryTotal, compareTotal);
 
-  const currentCount = isRoadMode
-    ? compareMode && compareRun
+  const currentCount =
+    compareMode && compareRun
       ? Math.max(playbackIndex, comparePlaybackIndex)
-      : playbackIndex
-    : currentStep;
-  const totalCount = isRoadMode ? maxRoadTotal : totalSteps;
+      : playbackIndex;
 
   const hasEvents = totalCount > 0;
 
   const handleTogglePlay = () => {
-    if (isRoadMode) {
-      if (!graphRun) return;
-      const isAllDone =
-        playbackIndex >= primaryTotal &&
-        (!compareMode || !compareRun || comparePlaybackIndex >= compareTotal);
+    if (!graphRun) return;
+    const isAllDone =
+      playbackIndex >= primaryTotal &&
+      (!compareMode || !compareRun || comparePlaybackIndex >= compareTotal);
 
-      if (isAllDone) {
-        setPlaybackIndex(0);
-        if (compareMode && compareRun) {
-          setComparePlaybackIndex(0);
-        }
-        useSimStore.setState({
-          elapsedTimeMs: 0,
-          compareElapsedTimeMs: 0,
-          primaryCompleted: false,
-          compareCompleted: false,
-          pathRevealProgress: 0,
-          comparePathRevealProgress: 0,
-        });
-        setIsPlaying(true);
-        setStatus('running');
-      } else {
-        const next = !isPlaying;
-        setIsPlaying(next);
-        setStatus(next ? 'running' : 'paused');
+    if (isAllDone) {
+      setPlaybackIndex(0);
+      if (compareMode && compareRun) {
+        setComparePlaybackIndex(0);
       }
+      useSimStore.setState({
+        elapsedTimeMs: 0,
+        compareElapsedTimeMs: 0,
+        primaryCompleted: false,
+        compareCompleted: false,
+        pathRevealProgress: 0,
+        comparePathRevealProgress: 0,
+      });
+      setIsPlaying(true);
+      setStatus('running');
     } else {
-      if (isRunning) {
-        setStatus('paused');
-      } else {
-        if (currentStep >= totalSteps && totalSteps > 0) {
-          setCurrentStep(0);
-          useSimStore.setState({ elapsedTimeMs: 0 });
-        }
-        setStatus('running');
-      }
+      const next = !isPlaying;
+      setIsPlaying(next);
+      setStatus(next ? 'running' : 'paused');
     }
   };
 
   const handleStepBack = () => {
-    if (isRoadMode) {
-      stepPlayback(-1);
-    } else {
-      if (currentStep > 0) {
-        setCurrentStep(currentStep - 1);
-      }
-    }
+    stepPlayback(-1);
   };
 
   const handleStepForward = () => {
-    if (isRoadMode) {
-      stepPlayback(1);
-    } else {
-      if (currentStep < totalSteps) {
-        setCurrentStep(currentStep + 1);
-      }
-    }
+    stepPlayback(1);
   };
 
   const handleScrub = (newVal: number) => {
-    if (isRoadMode) {
-      const nextPrimary = Math.min(primaryTotal, newVal);
-      setPlaybackIndex(nextPrimary);
+    const nextPrimary = Math.min(primaryTotal, newVal);
+    setPlaybackIndex(nextPrimary);
 
-      let nextCompare = 0;
-      if (compareMode && compareRun) {
-        nextCompare = Math.min(compareTotal, newVal);
-        setComparePlaybackIndex(nextCompare);
-      }
+    let nextCompare = 0;
+    if (compareMode && compareRun) {
+      nextCompare = Math.min(compareTotal, newVal);
+      setComparePlaybackIndex(nextCompare);
+    }
 
-      const primaryDone = nextPrimary >= primaryTotal;
-      const compareDone = !compareMode || !compareRun || nextCompare >= compareTotal;
-      const allDone = primaryDone && compareDone;
+    const primaryDone = nextPrimary >= primaryTotal;
+    const compareDone = !compareMode || !compareRun || nextCompare >= compareTotal;
+    const allDone = primaryDone && compareDone;
 
-      useSimStore.setState({
-        primaryCompleted: primaryDone,
-        compareCompleted: compareDone,
-        pathRevealProgress: primaryDone ? 1.0 : 0.0,
-        comparePathRevealProgress: compareDone ? 1.0 : 0.0,
-      });
+    useSimStore.setState({
+      primaryCompleted: primaryDone,
+      compareCompleted: compareDone,
+      pathRevealProgress: primaryDone ? 1.0 : 0.0,
+      comparePathRevealProgress: compareDone ? 1.0 : 0.0,
+    });
 
-      if (allDone) {
-        setIsPlaying(false);
-        setStatus('completed');
-      }
-    } else {
-      setCurrentStep(newVal);
+    if (allDone) {
+      setIsPlaying(false);
+      setStatus('completed');
     }
   };
 
@@ -150,9 +109,9 @@ export function TimelineBar() {
       {/* Playback Controls */}
       <div className="flex items-center gap-1 shrink-0">
         <IconButton
-          aria-label={isRunning ? 'Pause playback' : 'Play animation'}
-          tooltip={isRunning ? 'Pause (Space)' : 'Play (Space)'}
-          icon={isRunning ? <Pause size={18} /> : <Play size={18} />}
+          aria-label={isPlaying ? 'Pause playback' : 'Play animation'}
+          tooltip={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
+          icon={isPlaying ? <Pause size={18} /> : <Play size={18} />}
           onClick={handleTogglePlay}
           variant="secondary"
           disabled={!hasEvents}
@@ -181,22 +140,19 @@ export function TimelineBar() {
           onClick={resetSimulation}
         />
 
-        {isRoadMode && (
-          <button
-            type="button"
-            onClick={skipToResult}
-            disabled={!hasEvents || currentCount >= totalCount}
-            className="ml-1 px-2.5 py-1 text-xs font-medium rounded border border-line bg-surface-2 hover:bg-surface-3 text-fg-muted hover:text-fg disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-          >
-            Skip to result
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={skipToResult}
+          disabled={!hasEvents || currentCount >= totalCount}
+          className="ml-1 px-2.5 py-1 text-xs font-medium rounded border border-line bg-surface-2 hover:bg-surface-3 text-fg-muted hover:text-fg disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+        >
+          Skip to result
+        </button>
       </div>
 
       {/* Scrubber slider */}
       <div className="flex-1 flex items-center gap-3 min-w-0">
         <div className="relative flex-1 flex items-center h-4">
-          {/* Track background */}
           <div className="absolute w-full h-1 bg-surface-3 rounded-full overflow-hidden">
             <div
               className="h-full bg-primary"
@@ -228,7 +184,7 @@ export function TimelineBar() {
             <span className="text-fg font-medium">
               {(elapsedTimeMs / 1000).toFixed(1)}s
             </span>
-            {compareMode && compareRun && isRoadMode && (
+            {compareMode && compareRun && (
               <>
                 <span className="text-fg-muted font-sans">vs</span>
                 <span className="text-fg font-medium">
@@ -239,7 +195,7 @@ export function TimelineBar() {
           </div>
 
           <div className="flex items-center">
-            {compareMode && compareRun && isRoadMode ? (
+            {compareMode && compareRun ? (
               <div className="flex items-center gap-1 text-[11px]">
                 <span title="Primary algorithm steps" className="text-fg font-medium">
                   {Math.min(playbackIndex, primaryTotal).toLocaleString()}
@@ -259,9 +215,7 @@ export function TimelineBar() {
                 <span>{currentCount.toLocaleString()}</span>
                 <span className="mx-1">/</span>
                 <span>{totalCount.toLocaleString()}</span>
-                <span className="ml-1 text-[11px] font-sans">
-                  {isRoadMode ? 'roads' : 'steps'}
-                </span>
+                <span className="ml-1 text-[11px] font-sans">roads</span>
               </div>
             )}
           </div>

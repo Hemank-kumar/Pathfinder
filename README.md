@@ -109,5 +109,16 @@ Benchmarked on reference hardware (`win32`, Intel i3-1115G4 4 logical cores, `No
 
 ---
 
+## How Street-Level Exploration Works
+- The main simulator (`/`) runs exclusively on OpenStreetMap vector road graphs (`road_network`), separate from the raster **Grid Laboratory** at `/sandbox`.
+- During playback, active open-set frontier roads are painted progressively along each street's polyline geometry with a glowing frontier trail and expanding junction pulses (`Exploration feed` surfaces live street names, OSM highway classes, and percentage of the graph covered).
+- **Full Network Sweep** (`full_bfs` / `full_dfs`) explores every reachable street outward from Start across the connected component, automatically switching huge graphs (`>25k` edges) to `compact` recording for responsive playback.
+
+## How the Custom-Box Workflow Works
+1. **Load road network**: Press **`B`** or click **Draw custom rectangle** to drag a bounding box (or click two opposite corners; press **`Esc`** to cancel), or click **Use map view (~1.2 km²)** / **Explore this box**. Loading progress reports stage transitions (`Querying Overpass…` → `Building graph…` → `Caching extract…` → `Ready`).
+2. **Run search (auto-run & snapping)**: If valid Start and Destination pins already sit inside the newly loaded box, exploration starts automatically. If placed pins fall outside the box, use the one-click **Snap endpoints into box** action (or press **`R`** to run and auto-fit the corridor). The last loaded box key is persisted locally so reopening `/` restores cached graphs without re-fetching Overpass.
+
+---
+
 ## License & Attribution
 Map tiles, geocoding results, and road vector data courtesy of **© OpenStreetMap contributors** (ODbL).

@@ -10,6 +10,7 @@ import { runGraphDijkstra } from './graphDijkstra';
 import { runGraphGreedy } from './graphGreedy';
 import { runGraphWeightedAStar } from './graphWeightedAStar';
 import { runGraphYensKShortest } from './graphYensKShortest';
+import { runGraphFullSweep } from './graphFullSweep';
 import { runGraphLPAStar } from '@/lib/algorithms/incremental/lpaStar';
 import { runGraphDStarLite } from '@/lib/algorithms/incremental/dStarLite';
 import { GraphCostMode, GraphRun } from './types';
@@ -25,6 +26,7 @@ export { runGraphDijkstra } from './graphDijkstra';
 export { runGraphGreedy } from './graphGreedy';
 export { runGraphWeightedAStar } from './graphWeightedAStar';
 export { runGraphYensKShortest } from './graphYensKShortest';
+export { runGraphFullSweep } from './graphFullSweep';
 export { runGraphLPAStar, GraphLPAStarSolver } from '@/lib/algorithms/incremental/lpaStar';
 export { runGraphDStarLite, GraphDStarLiteSolver } from '@/lib/algorithms/incremental/dStarLite';
 
@@ -40,7 +42,9 @@ export type GraphAlgorithmId =
   | 'weighted_astar'
   | 'yens_k_shortest'
   | 'lpa_star'
-  | 'd_star_lite';
+  | 'd_star_lite'
+  | 'full_bfs'
+  | 'full_dfs';
 
 export function runGraphAlgorithm(
   algorithm: GraphAlgorithmId,
@@ -76,6 +80,10 @@ export function runGraphAlgorithm(
       return runGraphBFS(graph, startNode, endNode, mode, profile, recordingLevel);
     case 'dfs':
       return runGraphDFS(graph, startNode, endNode, mode, profile, recordingLevel);
+    case 'full_bfs':
+      return runGraphFullSweep(graph, startNode, 'full_bfs', mode, profile, recordingLevel);
+    case 'full_dfs':
+      return runGraphFullSweep(graph, startNode, 'full_dfs', mode, profile, recordingLevel);
     default:
       return runGraphAStar(graph, startNode, endNode, mode, profile, recordingLevel);
   }

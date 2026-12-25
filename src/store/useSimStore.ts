@@ -10,7 +10,12 @@ import {
 } from '@/domain/types';
 import { AlgorithmId, AlgorithmOptions, Point, Step } from '@/lib/algorithms/types';
 import { GridMatrixData } from '@/lib/data/rasterize';
-import { computeBBoxDimensionsMeters, createBBoxFromCenter } from '@/lib/data/geo';
+import { createBBoxFromCenter } from '@/lib/data/geo';
+import {
+  evaluatePostBoxLoad,
+  isCoordInsideBounds,
+  validateBoxBounds,
+} from '@/domain/routing/boxOrchestration';
 import { RoadGraph } from '@/lib/data/buildGraph';
 import {
   EdgeInspection,
@@ -88,7 +93,7 @@ interface SimState {
   setFlyToTarget: (target: { lat: number; lng: number; zoom?: number } | null) => void;
   setViewport: (center: [number, number], zoom: number) => void;
 
-  // Selected Area
+  // Selected Area & Box Load Orchestration
   bounds: MapBounds | null;
   setBounds: (bounds: MapBounds | null) => void;
   isDrawingBox: boolean;
@@ -97,6 +102,17 @@ interface SimState {
   setBoxStartCoord: (coord: LatLng | null) => void;
   expandBounds: (factor?: number) => Promise<boolean>;
   fitBoundsToEndpoints: () => Promise<boolean>;
+  streetExplorationOnly: boolean;
+  setStreetExplorationOnly: (enabled: boolean) => void;
+  loadStage: 'idle' | 'querying_overpass' | 'building_graph' | 'caching_extract' | 'ready' | 'error';
+  loadStageDetail: string | null;
+  lastFailedBounds: MapBounds | null;
+  lastFailedPreserveEndpoints: boolean;
+  retryLastRoadFetch: () => Promise<boolean>;
+  snapEndpointsIntoBox: () => number;
+  exploreCurrentBox: () => Promise<boolean>;
+  compareOnCurrentBox: () => Promise<boolean>;
+  restoreLastBoxFromCache: () => Promise<boolean>;
 
   // Road network & raster grid
   gridData: GridMatrixData | null;
@@ -144,6 +160,11 @@ interface SimState {
   setCostMode: (mode: GraphCostMode) => void;
   travelProfile: TravelProfile;
   setTravelProfile: (profile: TravelProfile) => void;
+  fullSweepMode: boolean;
+  setFullSweepMode: (enabled: boolean) => void;
+  fullSweepVariant: 'full_bfs' | 'full_dfs';
+  setFullSweepVariant: (variant: 'full_bfs' | 'full_dfs') => void;
+  sweepAutoCompactNote: string | null;
 
   // Compare mode
   compareMode: boolean;
@@ -236,7 +257,7 @@ function applyGraphSearchResults(
   let finalPath: FinalPath | null = null;
   let noPathFoundReason: string | null = null;
 
-  if (run.found) {
+  if (run.found && run.pathEdges.length > 0) {
     finalPath = {
       kind: 'road',
       pathEdges: run.pathEdges,
@@ -244,7 +265,7 @@ function applyGraphSearchResults(
       edgeCount: run.pathEdges.length,
       estimatedTimeSec: run.travelTimeSeconds,
     };
-  } else {
+  } else if (!run.found) {
     noPathFoundReason =
       'No route found between selected points (points may be separated by one-way/turn/profile restrictions or disconnected components).';
   }
@@ -304,7 +325,18 @@ function applyGraphSearchResults(
 
 export const useSimStore = create<SimState>((set, get) => ({
   viewMode: 'road_network',
-  setViewMode: (viewMode) => set({ viewMode }),
+  setViewMode: (viewMode) =>
+    set({ viewMode: get().streetExplorationOnly ? 'road_network' : viewMode }),
+  streetExplorationOnly: true,
+  setStreetExplorationOnly: (enabled) =>
+    set({
+      streetExplorationOnly: enabled,
+      ...(enabled ? { viewMode: 'road_network' } : {}),
+    }),
+  loadStage: 'idle',
+  loadStageDetail: null,
+  lastFailedBounds: null,
+  lastFailedPreserveEndpoints: false,
 
   jobLifecycle: 'idle',
   setJobLifecycle: (jobLifecycle) => set({ jobLifecycle }),
@@ -533,10 +565,15 @@ export const useSimStore = create<SimState>((set, get) => ({
     options?: { preserveEndpoints?: boolean }
   ) => {
     const preserveEndpoints = options?.preserveEndpoints ?? false;
-    const { areaKm2 } = computeBBoxDimensionsMeters(bounds);
-    if (areaKm2 > 1200) {
+    const validation = validateBoxBounds(bounds);
+    if (!validation.valid) {
+      const reason = validation.reason || 'Invalid bounding box.';
       set({
-        errorMessage: 'Selected region exceeds max fetch area (~1,200 km²). Please draw a slightly smaller area.',
+        loadStage: 'error',
+        loadStageDetail: reason,
+        errorMessage: reason,
+        lastFailedBounds: bounds,
+        lastFailedPreserveEndpoints: preserveEndpoints,
       });
       return false;
     }
@@ -552,16 +589,20 @@ export const useSimStore = create<SimState>((set, get) => ({
     const controller = new AbortController();
     activeFetchController = controller;
 
+    const activeProfile = get().travelProfile;
     const cacheKey = buildDatasetCacheKey({
       bounds,
       providerId: 'overpass',
-      profile: 'driving',
+      profile: activeProfile,
     });
 
     set({
       status: 'loading_roads',
       jobLifecycle: 'loading',
+      loadStage: 'querying_overpass',
+      loadStageDetail: 'Querying Overpass…',
       errorMessage: null,
+      lastFailedBounds: null,
       bounds,
     });
 
@@ -585,7 +626,7 @@ export const useSimStore = create<SimState>((set, get) => ({
       const { startCoord: curStart, endCoord: curEnd, travelProfile } = get();
       let startNodeId: number | null = null;
       let nextStart = curStart;
-      if (curStart) {
+      if (curStart && isCoordInsideBounds(curStart, bounds)) {
         const edgeSnap = spatialIndex.snapToEdge(curStart.lat, curStart.lng, travelProfile);
         const nodeSnap = edgeSnap ? null : spatialIndex.snap(curStart.lat, curStart.lng, travelProfile);
         if (edgeSnap) {
@@ -599,7 +640,7 @@ export const useSimStore = create<SimState>((set, get) => ({
 
       let endNodeId: number | null = null;
       let nextEnd = curEnd;
-      if (curEnd) {
+      if (curEnd && isCoordInsideBounds(curEnd, bounds)) {
         const edgeSnap = spatialIndex.snapToEdge(curEnd.lat, curEnd.lng, travelProfile);
         const nodeSnap = edgeSnap ? null : spatialIndex.snap(curEnd.lat, curEnd.lng, travelProfile);
         if (edgeSnap) {
@@ -614,6 +655,23 @@ export const useSimStore = create<SimState>((set, get) => ({
       return { startCoord: nextStart, endCoord: nextEnd, startNodeId, endNodeId };
     };
 
+    const persistLastBox = (key: string, b: MapBounds) => {
+      if (typeof localStorage === 'undefined') return;
+      try {
+        localStorage.setItem(
+          'pathfinder_last_box_v2',
+          JSON.stringify({
+            cacheKey: key,
+            bounds: b,
+            center: [(b.south + b.north) / 2, (b.west + b.east) / 2],
+            zoom: get().zoom,
+          })
+        );
+      } catch {
+        // Ignore storage quota errors cleanly
+      }
+    };
+
     try {
       // Check persistent IndexedDB / memory cache first for instant/offline hit
       const cached = await datasetCache.getNetwork(cacheKey);
@@ -622,6 +680,7 @@ export const useSimStore = create<SimState>((set, get) => ({
         await computeWorkerClient.setGraph(cacheKey, cached.graph);
         if (seq !== latestFetchSeq) return false;
         const snappedEnds = resolveEndpointSnapping(cached.graph, spatialIndex);
+        persistLastBox(cacheKey, bounds);
 
         set({
           gridData: cached.gridData,
@@ -632,6 +691,8 @@ export const useSimStore = create<SimState>((set, get) => ({
           inspectedEdge: null,
           status: 'ready',
           jobLifecycle: 'ready',
+          loadStage: 'ready',
+          loadStageDetail: `Ready (${cached.graph.nodeCount.toLocaleString()} nodes, ${cached.graph.edgeCount.toLocaleString()} edges)`,
           ...snappedEnds,
           startPoint: null,
           endPoint: null,
@@ -665,12 +726,23 @@ export const useSimStore = create<SimState>((set, get) => ({
       if (seq !== latestFetchSeq) return false;
 
       if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to download city road network.');
+        throw new Error(data.error || `Road API failed (HTTP ${res.status}).`);
       }
 
-      set({ status: 'rasterizing', jobLifecycle: 'building_graph' });
+      set({
+        status: 'rasterizing',
+        jobLifecycle: 'building_graph',
+        loadStage: 'building_graph',
+        loadStageDetail: 'Building graph…',
+      });
       const roads: RoadWay[] = data.roads || [];
       const turnRestrictions: RawTurnRestriction[] = data.turnRestrictions || [];
+
+      if (roads.length === 0) {
+        throw new Error(
+          'No drivable or walkable OSM streets found inside this box. Try drawing a larger box over streets.'
+        );
+      }
 
       const { graph, gridData: grid } = await computeWorkerClient.buildNetwork(
         cacheKey,
@@ -689,9 +761,16 @@ export const useSimStore = create<SimState>((set, get) => ({
 
       if (seq !== latestFetchSeq) return false;
 
+      if (graph.nodeCount === 0 || graph.edgeCount === 0) {
+        throw new Error(
+          'Road extract produced an empty graph (0 intersections). Try a larger urban bounding box.'
+        );
+      }
+
       const spatialIndex = new SpatialIndex(graph);
 
       // Persist asynchronously to IndexedDB cache
+      set({ loadStage: 'caching_extract', loadStageDetail: 'Caching extract…' });
       const label = `OSM ${bounds.south.toFixed(3)}, ${bounds.west.toFixed(3)}`;
       await datasetCache.putNetwork(
         cacheKey,
@@ -704,6 +783,7 @@ export const useSimStore = create<SimState>((set, get) => ({
         grid,
         'osm'
       );
+      persistLastBox(cacheKey, bounds);
 
       if (seq !== latestFetchSeq) return false;
 
@@ -718,6 +798,8 @@ export const useSimStore = create<SimState>((set, get) => ({
         inspectedEdge: null,
         status: 'ready',
         jobLifecycle: 'ready',
+        loadStage: 'ready',
+        loadStageDetail: `Ready (${graph.nodeCount.toLocaleString()} nodes, ${graph.edgeCount.toLocaleString()} edges)`,
         ...snappedEnds,
         startPoint: null,
         endPoint: null,
@@ -752,10 +834,14 @@ export const useSimStore = create<SimState>((set, get) => ({
         return false;
       }
       const message = (err as Error)?.message || 'Failed to load roads';
-      const { gridData, roadGraph } = get();
+      const { roadGraph } = get();
       set({
-        status: gridData || roadGraph ? 'ready' : 'idle',
+        status: roadGraph ? 'ready' : 'idle',
         jobLifecycle: 'failed',
+        loadStage: 'error',
+        loadStageDetail: message,
+        lastFailedBounds: bounds,
+        lastFailedPreserveEndpoints: preserveEndpoints,
         errorMessage: message,
       });
       return false;
@@ -763,6 +849,120 @@ export const useSimStore = create<SimState>((set, get) => ({
       if (activeFetchController === controller) {
         activeFetchController = null;
       }
+    }
+  },
+
+  retryLastRoadFetch: async () => {
+    const { lastFailedBounds, bounds, lastFailedPreserveEndpoints, fetchRoadsForBounds } = get();
+    const target = lastFailedBounds ?? bounds;
+    if (!target) return false;
+    return fetchRoadsForBounds(target, { preserveEndpoints: lastFailedPreserveEndpoints });
+  },
+
+  snapEndpointsIntoBox: () => {
+    const {
+      roadGraph,
+      spatialIndex,
+      startCoord,
+      endCoord,
+      startNodeId,
+      endNodeId,
+      travelProfile,
+    } = get();
+    if (!roadGraph || !spatialIndex || roadGraph.nodeCount === 0) return 0;
+
+    let snappedCount = 0;
+    let nextStart = startCoord;
+    let nextStartNode = startNodeId;
+    if (startCoord) {
+      const e = spatialIndex.snapToEdge(startCoord.lat, startCoord.lng, travelProfile);
+      const n = e ? null : spatialIndex.snap(startCoord.lat, startCoord.lng, travelProfile);
+      const nid = e ? e.nodeId : n ? n.nodeId : null;
+      if (nid !== null) {
+        nextStart = { lat: roadGraph.nodeLats[nid], lng: roadGraph.nodeLngs[nid] };
+        nextStartNode = nid;
+        snappedCount++;
+      }
+    }
+
+    let nextEnd = endCoord;
+    let nextEndNode = endNodeId;
+    if (endCoord) {
+      const e = spatialIndex.snapToEdge(endCoord.lat, endCoord.lng, travelProfile);
+      const n = e ? null : spatialIndex.snap(endCoord.lat, endCoord.lng, travelProfile);
+      const nid = e ? e.nodeId : n ? n.nodeId : null;
+      if (nid !== null) {
+        nextEnd = { lat: roadGraph.nodeLats[nid], lng: roadGraph.nodeLngs[nid] };
+        nextEndNode = nid;
+        snappedCount++;
+      }
+    }
+
+    set({
+      startCoord: nextStart,
+      startNodeId: nextStartNode,
+      endCoord: nextEnd,
+      endNodeId: nextEndNode,
+      errorMessage: null,
+      toastMessage: snappedCount > 0 ? 'Snapped endpoints onto streets inside the loaded box.' : null,
+    });
+    return snappedCount;
+  },
+
+  exploreCurrentBox: async () => {
+    const { bounds, center, startCoord, endCoord, fullSweepMode, fetchRoadsForBounds } = get();
+    const targetBounds = bounds ?? createBBoxFromCenter({ lat: center[0], lng: center[1] }, 1000);
+    const needLoad = !get().roadGraph || !get().bounds;
+    const ok = needLoad
+      ? await fetchRoadsForBounds(targetBounds, { preserveEndpoints: Boolean(startCoord || endCoord) })
+      : true;
+    if (!ok) return false;
+
+    const afterLoad = get();
+    if (afterLoad.startCoord || afterLoad.endCoord) {
+      afterLoad.snapEndpointsIntoBox();
+    }
+
+    const ready = get();
+    const check = evaluatePostBoxLoad({
+      fetchOk: true,
+      graphNodeCount: ready.roadGraph?.nodeCount ?? 0,
+      startCoord: ready.startCoord,
+      endCoord: ready.endCoord,
+      startNodeId: ready.startNodeId,
+      endNodeId: ready.endNodeId,
+      bounds: ready.bounds,
+      fullSweepMode,
+    });
+
+    if (check.autoRun) {
+      ready.runGraphSearch();
+      return true;
+    }
+
+    if (check.hint) {
+      set({ toastMessage: check.hint });
+    }
+    return false;
+  },
+
+  compareOnCurrentBox: async () => {
+    set({ compareMode: true });
+    return get().exploreCurrentBox();
+  },
+
+  restoreLastBoxFromCache: async () => {
+    if (typeof localStorage === 'undefined') return false;
+    const current = get();
+    if (current.roadGraph || current.bounds || current.jobLifecycle !== 'idle') return false;
+    try {
+      const raw = localStorage.getItem('pathfinder_last_box_v2');
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as { cacheKey?: string };
+      if (!parsed?.cacheKey) return false;
+      return current.loadCachedDataset(parsed.cacheKey);
+    } catch {
+      return false;
     }
   },
 
@@ -924,6 +1124,31 @@ export const useSimStore = create<SimState>((set, get) => ({
       if (endCoord) snapAndSetEndCoord(endCoord);
     }
   },
+  fullSweepMode: false,
+  fullSweepVariant: 'full_bfs',
+  sweepAutoCompactNote: null,
+  setFullSweepMode: (enabled) => {
+    const { roadGraph, recordingLevel } = get();
+    if (
+      enabled &&
+      roadGraph &&
+      (roadGraph.edgeCount > 25_000 || roadGraph.nodeCount > 15_000) &&
+      recordingLevel === 'full'
+    ) {
+      set({
+        fullSweepMode: true,
+        recordingLevel: 'compact',
+        sweepAutoCompactNote:
+          'Large graph (>25k edges): auto-switched recording to Compact for smooth full-network playback.',
+      });
+    } else {
+      set({
+        fullSweepMode: enabled,
+        sweepAutoCompactNote: enabled ? get().sweepAutoCompactNote : null,
+      });
+    }
+  },
+  setFullSweepVariant: (fullSweepVariant) => set({ fullSweepVariant }),
 
   compareMode: false,
   compareAlgorithm: 'dijkstra',
@@ -970,6 +1195,8 @@ export const useSimStore = create<SimState>((set, get) => ({
       startNodeId: initialStartNode,
       endNodeId: initialEndNode,
       algorithm,
+      fullSweepMode,
+      fullSweepVariant,
       costMode,
       travelProfile,
       recordingLevel,
@@ -979,54 +1206,67 @@ export const useSimStore = create<SimState>((set, get) => ({
       compareAlgorithm,
     } = get();
 
-    const hasPreSnappedEndpoints =
-      !!initialGraph && initialGraph.nodeCount > 0 && initialStartNode !== null && initialEndNode !== null;
+    const hasPreSnappedEndpoints = fullSweepMode
+      ? !!initialGraph && initialGraph.nodeCount > 0 && initialStartNode !== null
+      : !!initialGraph && initialGraph.nodeCount > 0 && initialStartNode !== null && initialEndNode !== null;
 
-    if ((!startCoord || !endCoord) && !hasPreSnappedEndpoints) {
+    if (fullSweepMode && !startCoord && !hasPreSnappedEndpoints) {
+      set({ errorMessage: 'Please click the map to place a Start point for Full Network Sweep.' });
+      return;
+    }
+
+    if (!fullSweepMode && (!startCoord || !endCoord) && !hasPreSnappedEndpoints) {
       set({ errorMessage: 'Please click the map to place both Start and Destination points.' });
       return;
     }
 
-    const primaryAlgo: GraphAlgorithmId =
-      algorithm === 'dijkstra' ||
-      algorithm === 'astar' ||
-      algorithm === 'bfs' ||
-      algorithm === 'dfs' ||
-      algorithm === 'greedy' ||
-      algorithm === 'bidirectional_astar' ||
-      algorithm === 'bidirectional_bfs' ||
-      algorithm === 'bidirectional_dijkstra' ||
-      algorithm === 'weighted_astar'
-        ? algorithm
-        : 'bidirectional_dijkstra';
+    const primaryAlgo: GraphAlgorithmId = fullSweepMode
+      ? fullSweepVariant
+      : algorithm === 'dijkstra' ||
+        algorithm === 'astar' ||
+        algorithm === 'bfs' ||
+        algorithm === 'dfs' ||
+        algorithm === 'greedy' ||
+        algorithm === 'bidirectional_astar' ||
+        algorithm === 'bidirectional_bfs' ||
+        algorithm === 'bidirectional_dijkstra' ||
+        algorithm === 'weighted_astar'
+      ? algorithm
+      : 'bidirectional_dijkstra';
 
     // Synchronous path when Worker API is unavailable (e.g. Node unit tests)
     if (typeof Worker === 'undefined') {
       const { roadGraph, startNodeId, endNodeId } = get();
-      if (!roadGraph || startNodeId === null || endNodeId === null) {
-        set({ errorMessage: 'Please set both start and destination points on the road network.' });
+      if (
+        !roadGraph ||
+        startNodeId === null ||
+        (!fullSweepMode && endNodeId === null)
+      ) {
+        set({ errorMessage: 'Please set start and destination points on the road network.' });
         return;
       }
+      const effectiveEnd = fullSweepMode ? (endNodeId ?? startNodeId) : endNodeId!;
       const run = runGraphAlgorithm(
         primaryAlgo,
         roadGraph,
         startNodeId,
-        endNodeId,
+        effectiveEnd,
         costMode,
         travelProfile,
         recordingLevel
       );
-      const compRun = compareMode
-        ? runGraphAlgorithm(
-            compareAlgorithm,
-            roadGraph,
-            startNodeId,
-            endNodeId,
-            costMode,
-            travelProfile,
-            recordingLevel
-          )
-        : null;
+      const compRun =
+        !fullSweepMode && compareMode
+          ? runGraphAlgorithm(
+              compareAlgorithm,
+              roadGraph,
+              startNodeId,
+              effectiveEnd,
+              costMode,
+              travelProfile,
+              recordingLevel
+            )
+          : null;
       set(applyGraphSearchResults(run, compRun, isAutoSpeed, eventsPerFrame));
       return;
     }
@@ -1040,25 +1280,45 @@ export const useSimStore = create<SimState>((set, get) => ({
         const curState = get();
         const activeBounds = curState.bounds ?? curState.roadGraph?.bounds;
         const eps = 1e-5;
-        const needsCorridorFetch =
+        const startOutside =
           !!startCoord &&
-          !!endCoord &&
-          (!curState.roadGraph ||
-            curState.roadGraph.nodeCount === 0 ||
-            curState.startNodeId === null ||
-            curState.endNodeId === null ||
-            !activeBounds ||
+          (!activeBounds ||
             startCoord.lat < activeBounds.south - eps ||
             startCoord.lat > activeBounds.north + eps ||
             startCoord.lng < activeBounds.west - eps ||
-            startCoord.lng > activeBounds.east + eps ||
+            startCoord.lng > activeBounds.east + eps);
+        const endOutside =
+          !fullSweepMode &&
+          !!endCoord &&
+          (!activeBounds ||
             endCoord.lat < activeBounds.south - eps ||
             endCoord.lat > activeBounds.north + eps ||
             endCoord.lng < activeBounds.west - eps ||
             endCoord.lng > activeBounds.east + eps);
 
+        const needsCorridorFetch = fullSweepMode
+          ? !!startCoord &&
+            (!curState.roadGraph ||
+              curState.roadGraph.nodeCount === 0 ||
+              curState.startNodeId === null ||
+              startOutside)
+          : !!startCoord &&
+            !!endCoord &&
+            (!curState.roadGraph ||
+              curState.roadGraph.nodeCount === 0 ||
+              curState.startNodeId === null ||
+              curState.endNodeId === null ||
+              startOutside ||
+              endOutside);
+
         if (needsCorridorFetch) {
-          const ok = await get().fitBoundsToEndpoints();
+          let ok = false;
+          if (fullSweepMode && !endCoord && startCoord) {
+            const box = createBBoxFromCenter(startCoord, 850);
+            ok = await get().fetchRoadsForBounds(box, { preserveEndpoints: true });
+          } else {
+            ok = await get().fitBoundsToEndpoints();
+          }
           if (searchSeq !== latestSearchSeq) return;
           if (!ok) {
             set({ jobLifecycle: 'failed', status: 'ready' });
@@ -1071,15 +1331,33 @@ export const useSimStore = create<SimState>((set, get) => ({
           !readyState.roadGraph ||
           readyState.roadGraph.nodeCount === 0 ||
           readyState.startNodeId === null ||
-          readyState.endNodeId === null
+          (!fullSweepMode && readyState.endNodeId === null)
         ) {
           set({
             jobLifecycle: 'failed',
             status: 'ready',
-            errorMessage: 'No drivable roads found between those coordinates. Try expanding the area.',
+            errorMessage: 'No drivable roads found around those coordinates. Try expanding the area.',
           });
           return;
         }
+
+        let effectiveRecordingLevel = recordingLevel;
+        if (
+          fullSweepMode &&
+          effectiveRecordingLevel === 'full' &&
+          (readyState.roadGraph.edgeCount > 25_000 || readyState.roadGraph.nodeCount > 15_000)
+        ) {
+          effectiveRecordingLevel = 'compact';
+          set({
+            recordingLevel: 'compact',
+            sweepAutoCompactNote:
+              'Large graph (>25k edges): auto-switched recording to Compact for smooth full-network playback.',
+          });
+        }
+
+        const effectiveEnd = fullSweepMode
+          ? readyState.endNodeId ?? readyState.startNodeId
+          : readyState.endNodeId!;
 
         const graphKey = readyState.activeGraphId || 'ad-hoc-graph';
         const run = await computeWorkerClient.runGraphSearch(
@@ -1087,10 +1365,10 @@ export const useSimStore = create<SimState>((set, get) => ({
           readyState.roadGraph,
           primaryAlgo,
           readyState.startNodeId,
-          readyState.endNodeId,
+          effectiveEnd,
           costMode,
           travelProfile,
-          recordingLevel,
+          effectiveRecordingLevel,
           (reqId) => {
             activeWorkerRequestId = reqId;
           }
@@ -1098,16 +1376,16 @@ export const useSimStore = create<SimState>((set, get) => ({
         if (searchSeq !== latestSearchSeq) return;
 
         let compRun: GraphRun | null = null;
-        if (compareMode) {
+        if (!fullSweepMode && compareMode) {
           compRun = await computeWorkerClient.runGraphSearch(
             graphKey,
             readyState.roadGraph,
             compareAlgorithm,
             readyState.startNodeId,
-            readyState.endNodeId,
+            effectiveEnd,
             costMode,
             travelProfile,
-            recordingLevel,
+            effectiveRecordingLevel,
             (reqId) => {
               activeWorkerRequestId = reqId;
             }

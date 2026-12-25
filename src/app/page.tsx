@@ -34,7 +34,12 @@ export default function SimulatorPage() {
   const toastMessage = useSimStore((s) => s.toastMessage);
   const setToastMessage = useSimStore((s) => s.setToastMessage);
 
-  // Keyboard shortcuts for simulator playback and cancellation
+  // Restore last persisted road box/extract from IndexedDB cache on mount
+  useEffect(() => {
+    void useSimStore.getState().restoreLastBoxFromCache();
+  }, []);
+
+  // Keyboard shortcuts for drawing box (B), running/replaying (R), playback (Space/Arrows), and cancel (Esc)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -57,13 +62,29 @@ export default function SimulatorPage() {
       } else if (e.code === 'ArrowLeft' && state.graphRun) {
         e.preventDefault();
         state.stepPlayback(-25);
-      } else if (e.key === 'r' || e.key === 'R') {
-        if (state.graphRun) {
+      } else if ((e.key === 'b' || e.key === 'B') && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        state.setIsDrawingBox(!state.isDrawingBox);
+      } else if ((e.key === 'r' || e.key === 'R') && !e.ctrlKey && !e.metaKey) {
+        if (state.startNodeId !== null && (state.fullSweepMode || state.endNodeId !== null)) {
+          if (!state.graphRun || state.status === 'ready') {
+            state.runGraphSearch();
+          } else {
+            state.setPlaybackIndex(0);
+            state.setIsPlaying(true);
+            state.setStatus('running');
+          }
+        } else if (state.graphRun) {
           state.setPlaybackIndex(0);
           state.setIsPlaying(true);
         }
       } else if (e.code === 'Escape') {
-        state.cancelComputation();
+        if (state.isDrawingBox) {
+          state.setIsDrawingBox(false);
+          state.setBoxStartCoord(null);
+        } else {
+          state.cancelComputation();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);

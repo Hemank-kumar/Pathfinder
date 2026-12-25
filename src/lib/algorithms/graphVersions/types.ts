@@ -13,6 +13,7 @@ export interface GraphRun {
   fromNodes: Int32Array;     // node the search expanded from
   toNodes: Int32Array;       // node reached
   kinds: Uint8Array;         // 0 = explored (visited), 1 = frontier/discovered
+  edgeFractions?: Float32Array; // 0..1 fraction along edge geometry reached per event
   // final result
   pathNodes: Int32Array;     // ordered node ids of the final route (empty if none)
   pathEdges: Int32Array;     // ordered edge ids of the final route
@@ -44,6 +45,7 @@ export class EventCollector {
   public fromNodes: Int32Array;
   public toNodes: Int32Array;
   public kinds: Uint8Array;
+  public edgeFractions: Float32Array;
 
   constructor(
     initialCapacity: number = 1024,
@@ -61,9 +63,16 @@ export class EventCollector {
     this.fromNodes = new Int32Array(this.capacity);
     this.toNodes = new Int32Array(this.capacity);
     this.kinds = new Uint8Array(this.capacity);
+    this.edgeFractions = new Float32Array(this.capacity);
   }
 
-  public record(edgeId: number, fromNode: number, toNode: number, kind: number): void {
+  public record(
+    edgeId: number,
+    fromNode: number,
+    toNode: number,
+    kind: number,
+    fraction: number = 1.0
+  ): void {
     if (this.level === 'none') return;
     // In compact mode, record only settled edges (kind === 0) to halve event volume
     if (this.level === 'compact' && kind !== 0) return;
@@ -80,6 +89,7 @@ export class EventCollector {
     this.fromNodes[this.count] = fromNode;
     this.toNodes[this.count] = toNode;
     this.kinds[this.count] = kind;
+    this.edgeFractions[this.count] = Math.max(0, Math.min(1, fraction));
     this.count++;
   }
 
@@ -103,6 +113,10 @@ export class EventCollector {
     const newKinds = new Uint8Array(this.capacity);
     newKinds.set(this.kinds);
     this.kinds = newKinds;
+
+    const newFractions = new Float32Array(this.capacity);
+    newFractions.set(this.edgeFractions);
+    this.edgeFractions = newFractions;
   }
 
   public finish(): {
@@ -110,6 +124,7 @@ export class EventCollector {
     fromNodes: Int32Array;
     toNodes: Int32Array;
     kinds: Uint8Array;
+    edgeFractions: Float32Array;
     recordingLevel: RecordingLevel;
     truncatedEvents: boolean;
   } {
@@ -119,6 +134,7 @@ export class EventCollector {
         fromNodes: new Int32Array(0),
         toNodes: new Int32Array(0),
         kinds: new Uint8Array(0),
+        edgeFractions: new Float32Array(0),
         recordingLevel: this.level,
         truncatedEvents: false,
       };
@@ -129,6 +145,7 @@ export class EventCollector {
       fromNodes: this.fromNodes.slice(0, this.count),
       toNodes: this.toNodes.slice(0, this.count),
       kinds: this.kinds.slice(0, this.count),
+      edgeFractions: this.edgeFractions.slice(0, this.count),
       recordingLevel: this.level,
       truncatedEvents: this.truncated,
     };

@@ -2,33 +2,18 @@
 
 import React, { useState } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
-import { useSimStore } from '@/store/useSimStore';
 
 export function Legend() {
   const [collapsed, setCollapsed] = useState(false);
-  const viewMode = useSimStore((s) => s.viewMode);
 
-  const roadLegendItems = [
+  const legendItems = [
     { label: 'Start point', color: 'var(--viz-start)', border: true },
     { label: 'End point', color: 'var(--viz-end)', border: true },
-    { label: 'Newly explored', color: 'var(--viz-frontier)', border: false },
-    { label: 'Explored', color: 'var(--viz-visited)', border: false },
-    { label: 'Final path', color: 'var(--viz-path)', border: false },
-    { label: 'Road network', color: 'var(--viz-road)', border: true },
+    { label: 'Active frontier', color: 'var(--viz-frontier)', border: false },
+    { label: 'Explored streets', color: 'var(--viz-visited)', border: false },
+    { label: 'Final route', color: 'var(--viz-path)', border: false },
+    { label: 'Street network', color: 'var(--viz-road)', border: true },
   ];
-
-  const gridLegendItems = [
-    { label: 'Start point', color: 'var(--viz-start)', border: true },
-    { label: 'End point', color: 'var(--viz-end)', border: true },
-    { label: 'Final path', color: 'var(--viz-path)', border: false },
-    { label: 'Current explorer', color: 'var(--viz-head)', border: true },
-    { label: 'Frontier (open wave)', color: 'var(--viz-frontier)', border: false },
-    { label: 'Visited streets', color: 'var(--viz-visited)', border: false },
-    { label: 'Wall / blocked', color: 'var(--viz-wall)', border: false },
-    { label: 'Road / walkable', color: 'var(--viz-road)', border: true },
-  ];
-
-  const legendItems = viewMode === 'road_network' ? roadLegendItems : gridLegendItems;
 
   return (
     <div

@@ -247,6 +247,138 @@ export function drawFinalPathProgressive(
 }
 
 /**
+ * Draws a partial edge along its projected polyline using segment-length-weighted
+ * interpolation up to `fraction` (0..1). Supports forward or reverse walk.
+ */
+export function drawPartialProjectedEdge(
+  ctx: CanvasRenderingContext2D,
+  edgeId: number,
+  fraction: number,
+  projected: ProjectedGeometry,
+  color: string,
+  lineWidth: number = 2.5,
+  dpr: number = 1,
+  viewport?: ViewportBounds,
+  reverse: boolean = false,
+  glow: boolean = true
+): void {
+  const frac = Math.max(0, Math.min(1, fraction));
+  if (frac <= 0) return;
+
+  const { offsets, points, edgeBBoxes } = projected;
+  if (edgeId < 0 || edgeId >= offsets.length - 1) return;
+  if (viewport && !isEdgeInViewport(edgeBBoxes, edgeId, viewport)) return;
+
+  const start = offsets[edgeId];
+  const end = offsets[edgeId + 1];
+  const coordCount = end - start;
+  if (coordCount < 4) return;
+
+  const vertexCount = coordCount >> 1;
+
+  ctx.save();
+  ctx.lineWidth = lineWidth * dpr;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = color;
+  if (glow) {
+    ctx.shadowBlur = 6 * dpr;
+    ctx.shadowColor = color;
+  }
+  ctx.beginPath();
+
+  const getX = (k: number) => points[reverse ? end - 2 - k * 2 : start + k * 2];
+  const getY = (k: number) => points[reverse ? end - 1 - k * 2 : start + k * 2 + 1];
+
+  if (frac >= 0.999) {
+    ctx.moveTo(getX(0), getY(0));
+    for (let k = 1; k < vertexCount; k++) {
+      ctx.lineTo(getX(k), getY(k));
+    }
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  let totalLength = 0;
+  for (let k = 0; k < vertexCount - 1; k++) {
+    const dx = getX(k + 1) - getX(k);
+    const dy = getY(k + 1) - getY(k);
+    totalLength += Math.hypot(dx, dy);
+  }
+
+  if (totalLength <= 1e-4) {
+    ctx.restore();
+    return;
+  }
+
+  const targetLength = totalLength * frac;
+  let accumulated = 0;
+
+  ctx.moveTo(getX(0), getY(0));
+  for (let k = 0; k < vertexCount - 1; k++) {
+    const x0 = getX(k);
+    const y0 = getY(k);
+    const x1 = getX(k + 1);
+    const y1 = getY(k + 1);
+    const segLen = Math.hypot(x1 - x0, y1 - y0);
+
+    if (accumulated + segLen <= targetLength) {
+      ctx.lineTo(x1, y1);
+      accumulated += segLen;
+    } else if (segLen > 1e-6) {
+      const t = Math.max(0, Math.min(1, (targetLength - accumulated) / segLen));
+      ctx.lineTo(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+      break;
+    } else {
+      break;
+    }
+  }
+
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Draws an expanding ring pulse animation at a settled junction coordinate.
+ */
+export function drawJunctionPulse(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radiusPx: number,
+  alpha: number,
+  color: string,
+  dpr: number = 1
+): void {
+  if (alpha <= 0.01 || radiusPx <= 0.5) return;
+  const [r, g, b] = (() => {
+    const trimmed = color.trim();
+    if (trimmed.startsWith('#')) {
+      const hex = trimmed.slice(1);
+      if (hex.length === 6) {
+        return [
+          parseInt(hex.slice(0, 2), 16),
+          parseInt(hex.slice(2, 4), 16),
+          parseInt(hex.slice(4, 6), 16),
+        ];
+      }
+    }
+    const m = trimmed.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+    if (m) return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)];
+    return [245, 158, 11];
+  })();
+
+  ctx.save();
+  ctx.lineWidth = Math.max(1.2, 1.8 * dpr);
+  ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha))})`;
+  ctx.beginPath();
+  ctx.arc(x * dpr, y * dpr, radiusPx * dpr, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
  * Draws start and end node markers with surface outlines.
  */
 export function drawNodeMarker(

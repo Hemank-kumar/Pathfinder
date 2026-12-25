@@ -148,4 +148,157 @@ test.describe('Pathfinder 2.0 Critical Browser Workflows', () => {
     await expect(page.getByText('Pathfinder 2.0').first()).toBeVisible();
     expect(errors).toEqual([]);
   });
+
+  test('Custom box drawing supports two-corner click, drag gesture, and ESC cancel', async ({ page }) => {
+    const roadRequests: Array<{ south: number; west: number; north: number; east: number }> = [];
+    await mockExternalAPIs(page);
+    await page.route('**/api/roads**', async (route) => {
+      const url = new URL(route.request().url());
+      roadRequests.push({
+        south: Number(url.searchParams.get('south')),
+        west: Number(url.searchParams.get('west')),
+        north: Number(url.searchParams.get('north')),
+        east: Number(url.searchParams.get('east')),
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          cached: true,
+          count: 1,
+          roads: [
+            {
+              id: 9001,
+              type: 'residential',
+              name: 'Rue Custom Test',
+              points: [
+                [48.854, 2.348],
+                [48.858, 2.356],
+              ],
+              nodeIds: [1, 2],
+            },
+          ],
+          turnRestrictions: [],
+        }),
+      });
+    });
+
+    await page.goto('/');
+    await page.getByRole('button', { name: /Explore map directly/i }).click();
+
+    const mapContainer = page.locator('.leaflet-container').first();
+    await expect(mapContainer).toBeVisible();
+    const box = await mapContainer.boundingBox();
+    expect(box).not.toBeNull();
+    const b = box!;
+
+    // 1. Two-corner click mode: 1st click sets corner 1, 2nd click fetches roads
+    await page.getByRole('button', { name: /Draw custom rectangle/i }).click();
+    await page.mouse.click(b.x + b.width * 0.30, b.y + b.height * 0.35);
+    expect(roadRequests.length).toBe(0);
+    await page.mouse.click(b.x + b.width * 0.55, b.y + b.height * 0.60);
+
+    await expect.poll(() => roadRequests.length).toBe(1);
+    expect(roadRequests[0].north).toBeGreaterThan(roadRequests[0].south);
+    expect(roadRequests[0].east).toBeGreaterThan(roadRequests[0].west);
+    await expect(page.getByText('Area ready')).toBeVisible({ timeout: 10_000 });
+
+    // 2. Drag gesture: mousedown -> move -> mouseup triggers fetch once
+    await page.getByRole('button', { name: /Draw custom rectangle/i }).click();
+    const startX = b.x + b.width * 0.40;
+    const startY = b.y + b.height * 0.40;
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(b.x + b.width * 0.70, b.y + b.height * 0.65, { steps: 6 });
+    await page.mouse.up();
+
+    await expect.poll(() => roadRequests.length).toBe(2);
+    expect(roadRequests[1].north).toBeGreaterThan(roadRequests[1].south);
+    expect(roadRequests[1].east).toBeGreaterThan(roadRequests[1].west);
+
+    // 3. ESC cancels drawing without firing a fetch
+    await page.getByRole('button', { name: /Draw custom rectangle/i }).click();
+    await page.mouse.click(b.x + b.width * 0.35, b.y + b.height * 0.45);
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('button', { name: /Draw custom rectangle/i })).toBeVisible();
+    expect(roadRequests.length).toBe(2);
+  });
+
+  test('Custom box auto-runs when endpoints are inside, snaps outside endpoints, and retries Overpass failures', async ({ page }) => {
+    let failNextRoadCall = true;
+    await mockExternalAPIs(page);
+    await page.route('**/api/roads**', async (route) => {
+      if (failNextRoadCall) {
+        failNextRoadCall = false;
+        await route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Mocked Overpass 502 failure' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          cached: true,
+          count: 2,
+          roads: [
+            {
+              id: 9001,
+              type: 'primary',
+              name: 'Rue de Rivoli',
+              points: [
+                [48.854, 2.346],
+                [48.856, 2.352],
+              ],
+              nodeIds: [1, 2],
+            },
+            {
+              id: 9002,
+              type: 'secondary',
+              name: 'Boulevard Haussmann',
+              points: [
+                [48.856, 2.352],
+                [48.858, 2.358],
+              ],
+              nodeIds: [2, 3],
+            },
+          ],
+          turnRestrictions: [],
+        }),
+      });
+    });
+
+    await page.goto('/');
+    await page.getByRole('button', { name: /Explore map directly/i }).click();
+
+    // 1. Overpass failure -> shows actual error alert + Retry button works
+    await page.getByRole('button', { name: /Use map view/i }).click();
+    await expect(page.getByRole('alert').getByText(/Mocked Overpass 502 failure/i)).toBeVisible();
+    await page.getByRole('button', { name: /Retry road load/i }).click();
+    await expect(page.getByText('Area ready')).toBeVisible({ timeout: 10_000 });
+
+    // 2. Place Start & End near center, then draw top-left custom box excluding them -> Snap endpoints into box works
+    const mapContainer = page.locator('.leaflet-container').first();
+    const box = (await mapContainer.boundingBox())!;
+    await page.mouse.click(box.x + box.width * 0.48, box.y + box.height * 0.50);
+    await page.mouse.click(box.x + box.width * 0.56, box.y + box.height * 0.52);
+
+    await page.getByRole('button', { name: /Draw custom rectangle/i }).click();
+    await page.mouse.click(box.x + box.width * 0.10, box.y + box.height * 0.12);
+    await page.mouse.click(box.x + box.width * 0.30, box.y + box.height * 0.32);
+    await expect(page.getByRole('button', { name: /Snap endpoints into box/i })).toBeVisible({ timeout: 10_000 });
+    await page.getByRole('button', { name: /Snap endpoints into box/i }).click();
+
+    // 3. Draw custom rectangle enclosing both snapped endpoints -> exploration auto-runs cleanly
+    await page.getByRole('button', { name: /Draw custom rectangle/i }).click();
+    await page.mouse.click(box.x + box.width * 0.15, box.y + box.height * 0.15);
+    await page.mouse.click(box.x + box.width * 0.85, box.y + box.height * 0.85);
+
+    await expect(page.getByText('Exploration feed')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText(/Path found/i)).toBeVisible({ timeout: 10_000 });
+  });
 });

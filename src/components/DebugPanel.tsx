@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useSimStore } from '@/store/useSimStore';
 import { computeBBoxDimensionsMeters } from '@/lib/data/geo';
 
@@ -27,15 +27,15 @@ export function DebugPanel() {
   });
 
   const bounds = useSimStore((s) => s.bounds);
-  const gridData = useSimStore((s) => s.gridData);
-  const startPoint = useSimStore((s) => s.startPoint);
-  const endPoint = useSimStore((s) => s.endPoint);
-  const simulationResult = useSimStore((s) => s.simulationResult);
+  const roadGraph = useSimStore((s) => s.roadGraph);
+  const startNodeId = useSimStore((s) => s.startNodeId);
+  const endNodeId = useSimStore((s) => s.endNodeId);
+  const graphRun = useSimStore((s) => s.graphRun);
   const status = useSimStore((s) => s.status);
   const errorMessage = useSimStore((s) => s.errorMessage);
-  const viewMode = useSimStore((s) => s.viewMode);
+  const travelProfile = useSimStore((s) => s.travelProfile);
 
-  // Poll canvas DOM state every 500ms when debug panel is visible
+  // Poll canvas DOM state every 600ms when debug panel is visible
   useEffect(() => {
     if (!showDebug) return;
 
@@ -66,97 +66,18 @@ export function DebugPanel() {
     return () => clearInterval(interval);
   }, [showDebug]);
 
-  // Compute connected components analysis of gridData
-  const componentAnalysis = useMemo(() => {
-    if (!gridData) return null;
-    const { width, height, matrix } = gridData;
-    const size = width * height;
-    const compMap = new Int32Array(size).fill(-1);
-
-    let compCount = 0;
-    const compSizes: number[] = [];
-
-    for (let i = 0; i < size; i++) {
-      if (matrix[i] !== 0 || compMap[i] !== -1) continue;
-
-      const compId = compCount++;
-      let currentSize = 0;
-      const queue = [i];
-      compMap[i] = compId;
-
-      let head = 0;
-      while (head < queue.length) {
-        const curr = queue[head++];
-        currentSize++;
-
-        const cx = curr % width;
-        const cy = Math.floor(curr / width);
-
-        const neighbors = [
-          [cx + 1, cy],
-          [cx - 1, cy],
-          [cx, cy + 1],
-          [cx, cy - 1],
-          [cx + 1, cy + 1],
-          [cx - 1, cy + 1],
-          [cx + 1, cy - 1],
-          [cx - 1, cy - 1],
-        ];
-
-        for (const [nx, ny] of neighbors) {
-          if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-            const nIdx = ny * width + nx;
-            if (matrix[nIdx] === 0 && compMap[nIdx] === -1) {
-              compMap[nIdx] = compId;
-              queue.push(nIdx);
-            }
-          }
-        }
-      }
-
-      compSizes.push(currentSize);
-    }
-
-    const largestCompSize = compSizes.length > 0 ? Math.max(...compSizes) : 0;
-    const largestCompIdx = compSizes.indexOf(largestCompSize);
-
-    // Check start and end component membership
-    let startCompId = -1;
-    let endCompId = -1;
-
-    if (startPoint && startPoint.x >= 0 && startPoint.x < width && startPoint.y >= 0 && startPoint.y < height) {
-      startCompId = compMap[startPoint.y * width + startPoint.x];
-    }
-
-    if (endPoint && endPoint.x >= 0 && endPoint.x < width && endPoint.y >= 0 && endPoint.y < height) {
-      endCompId = compMap[endPoint.y * width + endPoint.x];
-    }
-
-    const sameComponent = startCompId !== -1 && startCompId === endCompId;
-    const isStartInLargest = startCompId !== -1 && startCompId === largestCompIdx;
-    const isEndInLargest = endCompId !== -1 && endCompId === largestCompIdx;
-
-    return {
-      compCount,
-      largestCompSize,
-      startCompId,
-      endCompId,
-      sameComponent,
-      isStartInLargest,
-      isEndInLargest,
-    };
-  }, [gridData, startPoint, endPoint]);
-
   if (!showDebug) return null;
 
   const bboxDims = bounds ? computeBBoxDimensionsMeters(bounds) : null;
-  const totalCells = gridData ? gridData.width * gridData.height : 0;
-  const walkablePercent = totalCells > 0 && gridData ? ((gridData.roadCellCount / totalCells) * 100).toFixed(1) : '0';
-
-  const isStartWalkable =
-    gridData && startPoint ? gridData.matrix[startPoint.y * gridData.width + startPoint.x] === 0 : false;
-  const isEndWalkable =
-    gridData && endPoint ? gridData.matrix[endPoint.y * gridData.width + endPoint.x] === 0 : false;
+  const startComp =
+    roadGraph && startNodeId !== null && startNodeId < roadGraph.nodeCount
+      ? roadGraph.componentIds[startNodeId]
+      : -1;
+  const endComp =
+    roadGraph && endNodeId !== null && endNodeId < roadGraph.nodeCount
+      ? roadGraph.componentIds[endNodeId]
+      : -1;
+  const sameComponent = startComp !== -1 && startComp === endComp;
 
   return (
     <div
@@ -167,14 +88,14 @@ export function DebugPanel() {
       <div className="flex items-center justify-between border-b border-line pb-1.5 font-sans">
         <div className="flex items-center gap-1.5">
           <span className="w-2 h-2 rounded-full bg-warning animate-pulse" />
-          <span className="font-semibold text-xs text-fg">Grid Diagnostic Panel (?debug=1)</span>
+          <span className="font-semibold text-xs text-fg">Network Diagnostic Panel (?debug=1)</span>
         </div>
         <button
           type="button"
           onClick={() => setShowDebug(false)}
           className="text-fg-subtle hover:text-fg text-xs px-1"
         >
-          ✕
+          ×
         </button>
       </div>
 
@@ -182,8 +103,8 @@ export function DebugPanel() {
       <div className="space-y-1">
         <div className="text-fg-muted font-sans font-semibold text-[10px] uppercase">Simulation State</div>
         <div className="grid grid-cols-2 gap-x-2">
-          <span className="text-fg-subtle">Mode:</span>
-          <span className="font-semibold text-primary">{viewMode}</span>
+          <span className="text-fg-subtle">Profile:</span>
+          <span className="font-semibold text-primary">{travelProfile}</span>
           <span className="text-fg-subtle">Status:</span>
           <span>{status}</span>
           {errorMessage && (
@@ -202,12 +123,8 @@ export function DebugPanel() {
         <div className="text-fg-muted font-sans font-semibold text-[10px] uppercase">Selected Bounds</div>
         {bounds ? (
           <div className="space-y-0.5">
-            <div>
-              S: {bounds.south.toFixed(4)}, W: {bounds.west.toFixed(4)}
-            </div>
-            <div>
-              N: {bounds.north.toFixed(4)}, E: {bounds.east.toFixed(4)}
-            </div>
+            <div>S: {bounds.south.toFixed(4)}, W: {bounds.west.toFixed(4)}</div>
+            <div>N: {bounds.north.toFixed(4)}, E: {bounds.east.toFixed(4)}</div>
             {bboxDims && (
               <div className="text-fg-muted">
                 Span: {Math.round(bboxDims.widthMeters)}m × {Math.round(bboxDims.heightMeters)}m ({bboxDims.areaKm2.toFixed(2)} km²)
@@ -219,67 +136,49 @@ export function DebugPanel() {
         )}
       </div>
 
-      {/* Grid Matrix Analysis */}
+      {/* Vector Road Graph Analysis */}
       <div className="space-y-1 border-t border-line pt-1.5">
-        <div className="text-fg-muted font-sans font-semibold text-[10px] uppercase">Raster Matrix (0=road, 1=wall)</div>
-        {gridData ? (
+        <div className="text-fg-muted font-sans font-semibold text-[10px] uppercase">OSM Road Graph</div>
+        {roadGraph ? (
           <div className="space-y-0.5">
-            <div>
-              Dims: {gridData.width} × {gridData.height} ({totalCells.toLocaleString()} cells)
-            </div>
-            <div>Cell size: ~{gridData.cellSizeMeters.toFixed(1)} m</div>
-            <div>
-              Walkable cells: {gridData.roadCellCount.toLocaleString()} ({walkablePercent}%)
-            </div>
+            <div>Nodes: {roadGraph.nodeCount.toLocaleString()}</div>
+            <div>Directed edges: {roadGraph.edgeCount.toLocaleString()}</div>
+            <div>Connected components: {roadGraph.componentCount}</div>
+            <div>Turn restrictions: {roadGraph.turnRestrictions.length}</div>
           </div>
         ) : (
-          <div className="text-fg-subtle italic">No grid matrix generated</div>
+          <div className="text-fg-subtle italic">No road graph loaded</div>
         )}
       </div>
 
-      {/* Connected Components */}
-      {componentAnalysis && (
-        <div className="space-y-1 border-t border-line pt-1.5">
-          <div className="text-fg-muted font-sans font-semibold text-[10px] uppercase">Connectivity Analysis</div>
-          <div>Total components: {componentAnalysis.compCount}</div>
-          <div>Largest component: {componentAnalysis.largestCompSize.toLocaleString()} cells</div>
-          <div>
-            Same component:
-            <span className={componentAnalysis.sameComponent ? 'text-success font-semibold ml-1' : 'text-danger font-semibold ml-1'}>
-              {componentAnalysis.sameComponent ? 'YES' : 'NO (Path Impossible)'}
-            </span>
-          </div>
-        </div>
-      )}
-
       {/* Waypoints & Snapping */}
       <div className="space-y-1 border-t border-line pt-1.5">
-        <div className="text-fg-muted font-sans font-semibold text-[10px] uppercase">Waypoints & Snapping</div>
-        <div>
-          Start Pt:{' '}
-          {startPoint ? `(${startPoint.x}, ${startPoint.y})` : 'Not snapped'} | Walkable:{' '}
-          <span className={isStartWalkable ? 'text-success' : 'text-danger'}>{isStartWalkable ? 'YES' : 'NO'}</span>
-        </div>
-        <div>
-          End Pt:{' '}
-          {endPoint ? `(${endPoint.x}, ${endPoint.y})` : 'Not snapped'} | Walkable:{' '}
-          <span className={isEndWalkable ? 'text-success' : 'text-danger'}>{isEndWalkable ? 'YES' : 'NO'}</span>
-        </div>
+        <div className="text-fg-muted font-sans font-semibold text-[10px] uppercase">Waypoints & Connectivity</div>
+        <div>Start node: {startNodeId !== null ? `#${startNodeId} (comp ${startComp})` : 'Unset'}</div>
+        <div>End node: {endNodeId !== null ? `#${endNodeId} (comp ${endComp})` : 'Unset'}</div>
+        {startNodeId !== null && endNodeId !== null && (
+          <div>
+            Same component:
+            <span className={sameComponent ? 'text-success font-semibold ml-1' : 'text-danger font-semibold ml-1'}>
+              {sameComponent ? 'YES' : 'NO'}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Algorithm Output */}
       <div className="space-y-1 border-t border-line pt-1.5">
-        <div className="text-fg-muted font-sans font-semibold text-[10px] uppercase">Algorithm Execution</div>
-        {simulationResult ? (
+        <div className="text-fg-muted font-sans font-semibold text-[10px] uppercase">Graph Execution</div>
+        {graphRun ? (
           <div className="space-y-0.5">
-            <div>Found: {simulationResult.path.length > 0 ? 'YES' : 'NO'}</div>
-            <div>Steps recorded: {simulationResult.steps.length.toLocaleString()}</div>
-            <div>Visited count: {simulationResult.visitedCount.toLocaleString()}</div>
-            <div>Path length: {simulationResult.pathLength} cells</div>
-            <div>Runtime: {simulationResult.runtimeMs.toFixed(1)} ms</div>
+            <div>Found: {graphRun.found ? 'YES' : 'NO'}</div>
+            <div>Events recorded: {graphRun.edgeIds.length.toLocaleString()}</div>
+            <div>Visited nodes: {graphRun.visitedNodeCount.toLocaleString()}</div>
+            <div>Path edges: {graphRun.pathEdges.length}</div>
+            <div>Runtime: {graphRun.runtimeMs.toFixed(1)} ms</div>
           </div>
         ) : (
-          <div className="text-fg-subtle italic">No simulation run yet</div>
+          <div className="text-fg-subtle italic">No search run yet</div>
         )}
       </div>
 

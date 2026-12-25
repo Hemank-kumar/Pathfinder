@@ -61,7 +61,6 @@ const FEATURE_CARDS = [
 
 export function HomeLaunchpad() {
   const roadGraph = useSimStore((s) => s.roadGraph);
-  const gridData = useSimStore((s) => s.gridData);
   const status = useSimStore((s) => s.status);
   const center = useSimStore((s) => s.center);
   const travelProfile = useSimStore((s) => s.travelProfile);
@@ -74,8 +73,8 @@ export function HomeLaunchpad() {
   const [dismissed, setDismissed] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  // Auto-hide once any road network or raster grid is loaded, or when dismissed
-  if (dismissed || roadGraph !== null || gridData !== null || status !== 'idle') {
+  // Auto-hide once any road network is loaded, or when dismissed
+  if (dismissed || roadGraph !== null || status !== 'idle') {
     return null;
   }
 

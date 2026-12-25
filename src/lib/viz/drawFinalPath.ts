@@ -51,9 +51,11 @@ export function drawRoadFinalPath(
   }
   ctx.stroke();
 
-  // 2. High-contrast final path core (4 px wide in --viz-path)
+  // 2. High-contrast final path core (4 px wide in --viz-path with subtle glow)
   ctx.lineWidth = 4 * dpr;
   ctx.strokeStyle = colors.path;
+  ctx.shadowBlur = 8 * dpr;
+  ctx.shadowColor = colors.path;
   ctx.beginPath();
   for (let i = 0; i < count; i++) {
     const edgeId = pathEdges[i];

@@ -350,6 +350,9 @@ export function collectGraphRunTransferables(run: GraphRun): Transferable[] {
     run.pathNodes.buffer,
     run.pathEdges.buffer,
   ];
+  if (run.edgeFractions) {
+    buffers.push(run.edgeFractions.buffer);
+  }
   if (run.alternativePaths) {
     for (const alt of run.alternativePaths) {
       buffers.push(alt.pathNodes.buffer, alt.pathEdges.buffer);

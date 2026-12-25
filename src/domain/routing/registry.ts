@@ -11,7 +11,9 @@ export type UnifiedAlgorithmId =
   | 'yens_k_shortest'
   | 'jps'
   | 'lpa_star'
-  | 'd_star_lite';
+  | 'd_star_lite'
+  | 'full_bfs'
+  | 'full_dfs';
 
 export type GraphRepresentation = 'grid' | 'road_graph';
 export type CostModel =
@@ -288,6 +290,42 @@ export const ALGORITHM_REGISTRY: Record<UnifiedAlgorithmId, AlgorithmCapability>
     complexity: { time: 'Incremental repair', space: 'O(V)' },
     limitations: 'Searches backward from goal; higher memory/key maintenance overhead.',
     recommendedUseCases: 'Dynamic replanning with moving agent or live obstacle updates.',
+  },
+  full_bfs: {
+    id: 'full_bfs',
+    name: 'Full Network Sweep (BFS Wavefront)',
+    shortName: 'Sweep BFS',
+    category: 'unweighted',
+    implemented: true,
+    supportedGraphTypes: ['road_graph'],
+    supportedCostModels: ['unweighted'],
+    heuristicRequirement: 'none',
+    optimalityGuarantee: 'non_optimal',
+    supportsWeights: false,
+    supportsTurnRestrictions: false,
+    supportsVisualizationEvents: true,
+    supportsCancellation: false,
+    complexity: { time: 'O(V + E)', space: 'O(V)' },
+    limitations: 'Traverses entire connected component without target path reconstruction.',
+    recommendedUseCases: 'Exploring every street radiating from a starting location.',
+  },
+  full_dfs: {
+    id: 'full_dfs',
+    name: 'Full Network Sweep (DFS Street Snake)',
+    shortName: 'Sweep DFS',
+    category: 'unweighted',
+    implemented: true,
+    supportedGraphTypes: ['road_graph'],
+    supportedCostModels: ['unweighted'],
+    heuristicRequirement: 'none',
+    optimalityGuarantee: 'non_optimal',
+    supportsWeights: false,
+    supportsTurnRestrictions: false,
+    supportsVisualizationEvents: true,
+    supportsCancellation: false,
+    complexity: { time: 'O(V + E)', space: 'O(V)' },
+    limitations: 'Traverses entire connected component deeply without target path reconstruction.',
+    recommendedUseCases: 'Demonstrating deep winding exploration across every reachable street.',
   },
 };
 

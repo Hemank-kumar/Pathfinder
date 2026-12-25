@@ -13,6 +13,10 @@ import { SafeMapContainer as MapContainer } from './SafeMapContainer';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { useSimStore, LatLng } from '@/store/useSimStore';
+import {
+  MIN_BOX_SPAN_DEG,
+  evaluatePostBoxLoad,
+} from '@/domain/routing/boxOrchestration';
 import { RoadExplorationCanvas } from './RoadExplorationCanvas';
 import { useRoadPlayback } from '@/lib/viz/useRoadPlayback';
 
@@ -76,24 +80,44 @@ function MapController() {
   const setErrorMessage = useSimStore((s) => s.setErrorMessage);
 
   const [mousePreview, setMousePreview] = useState<LatLng | null>(null);
+  const [dragPreviewOrigin, setDragPreviewOrigin] = useState<LatLng | null>(null);
   const dragStartRef = useRef<LatLng | null>(null);
   const suppressNextClickRef = useRef(false);
 
-  // Lock map panning/zooming while drawing a custom rectangle so drag-to-draw works seamlessly
+  // Lock map panning/zooming while drawing a custom rectangle and support ESC cancellation
   useEffect(() => {
-    if (isDrawingBox) {
-      map.dragging.disable();
-      map.doubleClickZoom.disable();
-    } else {
+    if (!isDrawingBox) {
       map.dragging.enable();
       map.doubleClickZoom.enable();
       dragStartRef.current = null;
+      suppressNextClickRef.current = false;
+      return;
     }
+
+    map.dragging.disable();
+    map.doubleClickZoom.disable();
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' || ev.code === 'Escape') {
+        ev.preventDefault();
+        dragStartRef.current = null;
+        suppressNextClickRef.current = false;
+        setDragPreviewOrigin(null);
+        setMousePreview(null);
+        setBoxStartCoord(null);
+        setIsDrawingBox(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
     return () => {
+      window.removeEventListener('keydown', onKeyDown);
       map.dragging.enable();
       map.doubleClickZoom.enable();
+      dragStartRef.current = null;
+      suppressNextClickRef.current = false;
     };
-  }, [isDrawingBox, map]);
+  }, [isDrawingBox, map, setBoxStartCoord, setIsDrawingBox]);
 
   // Handle flyTo animation when user selects from search bar or preset
   useEffect(() => {
@@ -106,29 +130,62 @@ function MapController() {
     }
   }, [flyToTarget, map, setFlyToTarget]);
 
-  const finishDrawnRectangle = (a: LatLng, b: LatLng) => {
-    const south = Math.min(a.lat, b.lat);
-    const north = Math.max(a.lat, b.lat);
-    const west = Math.min(a.lng, b.lng);
-    const east = Math.max(a.lng, b.lng);
+  const finishDrawnRectangle = async (a: LatLng, b: LatLng) => {
+    const rawLatSpan = Math.abs(a.lat - b.lat);
+    const rawLngSpan = Math.abs(a.lng - b.lng);
+    let south = Math.min(a.lat, b.lat);
+    let north = Math.max(a.lat, b.lat);
+    let west = Math.min(a.lng, b.lng);
+    let east = Math.max(a.lng, b.lng);
 
     setIsDrawingBox(false);
     setBoxStartCoord(null);
+    setDragPreviewOrigin(null);
     setMousePreview(null);
     dragStartRef.current = null;
 
-    if (north - south <= 0.00015 || east - west <= 0.00015) {
-      setErrorMessage('Rectangle was too tiny — click and drag (or click two wide corners) to draw a street area.');
+    if (map.distance([a.lat, a.lng], [b.lat, b.lng]) <= 15) {
+      setErrorMessage(
+        `Rectangle too tiny (${rawLatSpan.toFixed(5)}° × ${rawLngSpan.toFixed(5)}°) — minimum required size is ${MIN_BOX_SPAN_DEG.toFixed(5)}° × ${MIN_BOX_SPAN_DEG.toFixed(5)}° (~15m).`
+      );
       return;
     }
 
-    const insideBox = (pt: LatLng | null) =>
-      !!pt && pt.lat >= south && pt.lat <= north && pt.lng >= west && pt.lng <= east;
+    // Ensure intentional thin horizontal or vertical drags satisfy /api/roads min span (> 0.0001°)
+    if (north - south < 0.0002) {
+      const mid = (south + north) / 2;
+      south = mid - 0.00015;
+      north = mid + 0.00015;
+    }
+    if (east - west < 0.0002) {
+      const mid = (west + east) / 2;
+      west = mid - 0.00015;
+      east = mid + 0.00015;
+    }
 
-    fetchRoadsForBounds(
+    const hadEndpoints = Boolean(startCoord || endCoord);
+    const ok = await fetchRoadsForBounds(
       { south, west, north, east },
-      { preserveEndpoints: insideBox(startCoord) || insideBox(endCoord) }
+      { preserveEndpoints: hadEndpoints }
     );
+
+    const postState = useSimStore.getState();
+    const evalRes = evaluatePostBoxLoad({
+      fetchOk: ok,
+      graphNodeCount: postState.roadGraph?.nodeCount ?? 0,
+      startCoord: postState.startCoord,
+      endCoord: postState.endCoord,
+      startNodeId: postState.startNodeId,
+      endNodeId: postState.endNodeId,
+      bounds: postState.bounds,
+      fullSweepMode: postState.fullSweepMode,
+    });
+
+    if (evalRes.autoRun) {
+      postState.runGraphSearch();
+    } else if (evalRes.hint) {
+      postState.setToastMessage(evalRes.hint);
+    }
   };
 
   useMapEvents({
@@ -138,15 +195,15 @@ function MapController() {
     },
     mousedown: (e) => {
       if (!isDrawingBox) return;
+      const pt = { lat: e.latlng.lat, lng: e.latlng.lng };
+      dragStartRef.current = pt;
       if (!boxStartCoord) {
-        const pt = { lat: e.latlng.lat, lng: e.latlng.lng };
-        dragStartRef.current = pt;
-        setBoxStartCoord(pt);
+        setDragPreviewOrigin(pt);
         setMousePreview(pt);
       }
     },
     mousemove: (e) => {
-      if (isDrawingBox && boxStartCoord) {
+      if (isDrawingBox && (boxStartCoord || dragStartRef.current)) {
         setMousePreview({ lat: e.latlng.lat, lng: e.latlng.lng });
       }
     },
@@ -154,14 +211,14 @@ function MapController() {
       if (!isDrawingBox || !dragStartRef.current) return;
       const startPt = dragStartRef.current;
       const endPt = { lat: e.latlng.lat, lng: e.latlng.lng };
-      const latDelta = Math.abs(endPt.lat - startPt.lat);
-      const lngDelta = Math.abs(endPt.lng - startPt.lng);
+      const distMeters = map.distance([startPt.lat, startPt.lng], [endPt.lat, endPt.lng]);
       dragStartRef.current = null;
+      setDragPreviewOrigin(null);
 
-      // If user dragged > ~20m, complete rectangle on mouseup directly
-      if (latDelta > 0.0002 && lngDelta > 0.0002) {
+      // Drag gesture (> 15m): finish immediately and suppress synthetic trailing click
+      if (distMeters > 15) {
         suppressNextClickRef.current = true;
-        finishDrawnRectangle(startPt, endPt);
+        void finishDrawnRectangle(startPt, endPt);
       }
     },
     click: (e) => {
@@ -170,12 +227,14 @@ function MapController() {
         return;
       }
 
-      // 1. Box selection mode (click two opposite corners fallback)
+      // 1. Two-corner click mode: 1st click sets corner 1, 2nd click finishes
       if (isDrawingBox) {
+        const pt = { lat: e.latlng.lat, lng: e.latlng.lng };
         if (!boxStartCoord) {
-          setBoxStartCoord({ lat: e.latlng.lat, lng: e.latlng.lng });
+          setBoxStartCoord(pt);
+          setMousePreview(pt);
         } else {
-          finishDrawnRectangle(boxStartCoord, { lat: e.latlng.lat, lng: e.latlng.lng });
+          void finishDrawnRectangle(boxStartCoord, pt);
         }
         return;
       }
@@ -197,14 +256,16 @@ function MapController() {
     },
   });
 
+  const previewOrigin = boxStartCoord ?? dragPreviewOrigin;
+
   return (
     <>
       {/* Box Drawing Preview */}
-      {isDrawingBox && boxStartCoord && mousePreview && (
+      {isDrawingBox && previewOrigin && mousePreview && (
         <Rectangle
           bounds={[
-            [Math.min(boxStartCoord.lat, mousePreview.lat), Math.min(boxStartCoord.lng, mousePreview.lng)],
-            [Math.max(boxStartCoord.lat, mousePreview.lat), Math.max(boxStartCoord.lng, mousePreview.lng)],
+            [Math.min(previewOrigin.lat, mousePreview.lat), Math.min(previewOrigin.lng, mousePreview.lng)],
+            [Math.max(previewOrigin.lat, mousePreview.lat), Math.max(previewOrigin.lng, mousePreview.lng)],
           ]}
           pathOptions={{
             color: 'var(--fg)',
