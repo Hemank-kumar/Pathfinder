@@ -98,7 +98,8 @@ export const bfs: Algorithm = (
 
       visited[nextIdx] = 1;
       parents[nextIdx] = currentIdx;
-      distances[nextIdx] = currentDist + moveCosts[i];
+      const cellW = resolveCellWeight(weights, nextIdx) ?? 1;
+      distances[nextIdx] = currentDist + moveCosts[i] * cellW;
       queue.push(nextIdx);
       if (recordFull) steps.push({ type: 'frontier', x: nextX, y: nextY });
     }

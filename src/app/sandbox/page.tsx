@@ -856,17 +856,29 @@ export default function SandboxPage() {
                   resetReplay();
                 }}
                 options={[
-                  { value: 'astar', label: 'A* Search' },
-                  { value: 'weighted_astar', label: 'Weighted A* (1.5x)' },
-                  { value: 'jps', label: 'Jump Point Search (8-Dir)' },
-                  { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra' },
-                  { value: 'dijkstra', label: "Dijkstra's Algorithm" },
-                  { value: 'bidirectional_bfs', label: 'Bidirectional BFS' },
-                  { value: 'bfs', label: 'Breadth-First Search (BFS)' },
-                  { value: 'dfs', label: 'Depth-First Search (DFS)' },
-                  { value: 'greedy', label: 'Greedy Best-First' },
+                  { value: 'astar', label: 'A* Search (Shortest-Path Optimal)' },
+                  { value: 'bidirectional_astar', label: 'Bidirectional A* (Optimal)' },
+                  { value: 'weighted_astar', label: 'Weighted A* (1.5x, Bounded Suboptimal)' },
+                  { value: 'jps', label: 'Jump Point Search (8-Dir Unweighted, Optimal)' },
+                  { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra (Optimal)' },
+                  { value: 'dijkstra', label: "Dijkstra's Algorithm (Optimal)" },
+                  { value: 'bidirectional_bfs', label: 'Bidirectional BFS (Equal-Cost Only)' },
+                  { value: 'bfs', label: 'Breadth-First Search (Equal-Cost Only)' },
+                  { value: 'dfs', label: 'Depth-First Search (DFS — Not Optimal)' },
+                  { value: 'greedy', label: 'Greedy Best-First (Not Optimal)' },
                 ]}
               />
+
+              {(algorithm === 'bfs' || algorithm === 'bidirectional_bfs') && (
+                <p className="text-[11px] text-warning bg-warning-bg border border-warning/20 rounded px-2 py-1 leading-snug">
+                  BFS only guarantees the shortest path when all moves cost the same (unweighted 4-directional grid).
+                </p>
+              )}
+              {(algorithm === 'dfs' || algorithm === 'greedy') && (
+                <p className="text-[11px] text-warning bg-warning-bg border border-warning/20 rounded px-2 py-1 leading-snug">
+                  {algorithm === 'dfs' ? 'DFS' : 'Greedy Best-First'} is not guaranteed to find the shortest path.
+                </p>
+              )}
 
               <Toggle
                 label="Allow diagonal moves"
@@ -874,6 +886,15 @@ export default function SandboxPage() {
                 checked={allowDiagonal}
                 onChange={(checked) => {
                   setAllowDiagonal(checked);
+                  setHeuristic((prev) =>
+                    checked
+                      ? prev === 'manhattan'
+                        ? 'octile'
+                        : prev
+                      : prev === 'octile'
+                        ? 'manhattan'
+                        : prev
+                  );
                   resetReplay();
                 }}
               />
@@ -899,6 +920,7 @@ export default function SandboxPage() {
               )}
 
               {(algorithm === 'astar' ||
+                algorithm === 'bidirectional_astar' ||
                 algorithm === 'weighted_astar' ||
                 algorithm === 'jps' ||
                 algorithm === 'greedy') && (

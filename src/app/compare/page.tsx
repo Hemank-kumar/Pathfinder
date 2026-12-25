@@ -389,8 +389,14 @@ export default function ComparePage() {
                       />
                       <span className="truncate">{cap.name}</span>
                     </span>
-                    <span className="text-[10px] font-mono text-fg-subtle ml-2">
-                      {cap.supportsWeights ? 'weighted' : 'unweighted'}
+                    <span className="text-[10px] font-mono text-fg-subtle ml-2 shrink-0">
+                      {cap.optimalityGuarantee === 'optimal'
+                        ? 'optimal'
+                        : cap.optimalityGuarantee === 'optimal_unweighted_4dir'
+                          ? 'equal-cost only'
+                          : cap.optimalityGuarantee === 'bounded_suboptimal'
+                            ? 'bounded'
+                            : 'not optimal'}
                     </span>
                   </label>
                 );

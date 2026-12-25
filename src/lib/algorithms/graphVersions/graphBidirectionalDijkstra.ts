@@ -5,6 +5,7 @@ import {
   getEdgeSpeedForProfile,
 } from '@/lib/data/buildGraph';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
+import { compareHeapPriority } from '../gridShared';
 import { EventCollector, GraphCostMode, GraphRun } from './types';
 import {
   createEmptyGraphRun,
@@ -87,11 +88,8 @@ export function runGraphBidirectionalDijkstra(
   const settledB = new Uint8Array(graph.nodeCount);
   const exploredEdges = new Uint8Array(graph.edgeCount);
 
-  const cmp = (a: { item: number; priority: number }, b: { item: number; priority: number }) =>
-    a.priority !== b.priority ? a.priority - b.priority : a.item - b.item;
-
-  const pqF = new PriorityQueue<number>(cmp);
-  const pqB = new PriorityQueue<number>(cmp);
+  const pqF = new PriorityQueue<number>(compareHeapPriority);
+  const pqB = new PriorityQueue<number>(compareHeapPriority);
 
   distF[startNode] = 0;
   distB[endNode] = 0;
@@ -105,6 +103,24 @@ export function runGraphBidirectionalDijkstra(
   let exploredEdgeCount = 0;
 
   while (!pqF.isEmpty() && !pqB.isEmpty()) {
+    while (!pqF.isEmpty()) {
+      const peek = pqF.peek();
+      if (peek !== undefined && settledF[peek]) {
+        pqF.pop();
+      } else {
+        break;
+      }
+    }
+    while (!pqB.isEmpty()) {
+      const peek = pqB.peek();
+      if (peek !== undefined && settledB[peek]) {
+        pqB.pop();
+      } else {
+        break;
+      }
+    }
+    if (pqF.isEmpty() || pqB.isEmpty()) break;
+
     const topF = pqF.peekPriority() ?? Infinity;
     const topB = pqB.peekPriority() ?? Infinity;
     // Standard bidirectional Dijkstra stopping condition:

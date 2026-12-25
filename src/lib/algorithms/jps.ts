@@ -10,6 +10,7 @@ import {
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import { octile } from '@/lib/utils/heuristics';
 import {
+  compareHeapPriority,
   emptyGridResult,
   getDiagonalPolicy,
   isDiagonalBlocked,
@@ -227,11 +228,7 @@ export const jps: Algorithm = (
   const parents = new Int32Array(size).fill(-1);
   const closed = new Uint8Array(size);
 
-  const pq = new PriorityQueue<number>((a, b) => {
-    if (a.priority !== b.priority) return a.priority - b.priority;
-    if (a.tieBreak !== b.tieBreak) return a.tieBreak - b.tieBreak;
-    return a.item - b.item;
-  });
+  const pq = new PriorityQueue<number>(compareHeapPriority);
 
   const startH = octile(start, end);
   gScores[startIndex] = 0;

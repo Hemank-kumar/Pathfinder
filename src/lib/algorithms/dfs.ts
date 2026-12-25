@@ -97,11 +97,12 @@ export const dfs: Algorithm = (
         continue;
       }
 
-      if (weights && resolveCellWeight(weights, nextIdx) === null) continue;
+      const weightMultiplier = resolveCellWeight(weights, nextIdx);
+      if (weightMultiplier === null) continue;
 
       discovered[nextIdx] = 1;
       parents[nextIdx] = currentIdx;
-      distances[nextIdx] = currentDist + moveCosts[i];
+      distances[nextIdx] = currentDist + moveCosts[i] * weightMultiplier;
       stack.push(nextIdx);
       if (recordFull) steps.push({ type: 'frontier', x: nextX, y: nextY });
     }

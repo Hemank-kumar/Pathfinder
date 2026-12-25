@@ -7,6 +7,7 @@ import {
 } from '@/lib/data/buildGraph';
 import { haversineDistanceMeters } from '@/lib/data/geo';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
+import { compareHeapPriority } from '../gridShared';
 import { EventCollector, GraphCostMode, GraphRun } from './types';
 import {
   createEmptyGraphRun,
@@ -22,8 +23,8 @@ import { runTurnAwareBidirectionalWeighted } from './graphBidirectionalTurnAware
 /**
  * Bidirectional A* Search for RoadGraph.
  * Simultaneously explores streets outward from both Start (forward) and Destination (reverse)
- * using admissible haversine/time bounds and exact front-to-end Pohl stopping rule:
- * stop only once min(min_f_forward, min_f_reverse) >= best_path_cost.
+ * using consistent balanced potentials p(v) = (h(v, target) - h(start, v)) / 2:
+ * keyF = gF + p(v), keyB = gB - p(v), stopping when minKeyF + minKeyB >= best_path_cost.
  */
 export function runGraphBidirectionalAStar(
   graph: RoadGraph,
@@ -87,6 +88,8 @@ export function runGraphBidirectionalAStar(
     return mode === 'shortest' ? d : d / maxSpeed;
   };
 
+  const potential = (node: number): number => (hToEnd(node) - hToStart(node)) * 0.5;
+
   if (
     profile !== 'walking' &&
     graph.prohibitedTurns &&
@@ -118,40 +121,47 @@ export function runGraphBidirectionalAStar(
   const settledB = new Uint8Array(graph.nodeCount);
   const exploredEdges = new Uint8Array(graph.edgeCount);
 
-  const cmp = (
-    a: { item: number; priority: number; tieBreak: number },
-    b: { item: number; priority: number; tieBreak: number }
-  ) => {
-    if (a.priority !== b.priority) return a.priority - b.priority;
-    if (a.tieBreak !== b.tieBreak) return a.tieBreak - b.tieBreak;
-    return a.item - b.item;
-  };
-
-  const pqF = new PriorityQueue<number>(cmp);
-  const pqB = new PriorityQueue<number>(cmp);
+  const pqF = new PriorityQueue<number>(compareHeapPriority);
+  const pqB = new PriorityQueue<number>(compareHeapPriority);
 
   const h0 = hToEnd(startNode);
+  const pStart = potential(startNode);
+  const pEnd = potential(endNode);
   gF[startNode] = 0;
   gB[endNode] = 0;
-  pqF.push(startNode, h0, h0);
-  pqB.push(endNode, h0, h0);
+  pqF.push(startNode, pStart, h0);
+  pqB.push(endNode, -pEnd, h0);
 
   let bestMu = Infinity;
   let meetNode = -1;
   let meetEdge = -1;
   let visitedNodeCount = 0;
   let exploredEdgeCount = 0;
-  let turn = 0;
 
   while (!pqF.isEmpty() && !pqB.isEmpty()) {
+    while (!pqF.isEmpty()) {
+      const peek = pqF.peek();
+      if (peek !== undefined && settledF[peek]) {
+        pqF.pop();
+      } else {
+        break;
+      }
+    }
+    while (!pqB.isEmpty()) {
+      const peek = pqB.peek();
+      if (peek !== undefined && settledB[peek]) {
+        pqB.pop();
+      } else {
+        break;
+      }
+    }
+    if (pqF.isEmpty() || pqB.isEmpty()) break;
+
     const topF = pqF.peekPriority() ?? Infinity;
     const topB = pqB.peekPriority() ?? Infinity;
-    // Bidirectional A* stopping condition:
-    // Both min(fF) and min(fB) lower-bound any unseen path; stop when min(topF, topB) >= bestMu.
-    if (Math.min(topF, topB) >= bestMu) break;
+    if (topF + topB >= bestMu) break;
 
-    const expandForward = topF < bestMu && (turn % 2 === 0 || topB >= bestMu);
-    turn++;
+    const expandForward = topF <= topB;
 
     if (expandForward) {
       const u = pqF.pop()!;
@@ -178,10 +188,10 @@ export function runGraphBidirectionalAStar(
           parentNodeF[v] = u;
           parentEdgeF[v] = eid;
           const h = hToEnd(v);
-          const f = cand + h;
-          pqF.push(v, f, h);
+          const key = cand + potential(v);
+          pqF.push(v, key, h);
 
-          collector.record(eid, u, v, 1, 1.0, 0, cand, f);
+          collector.record(eid, u, v, 1, 1.0, 0, cand, cand + h);
           if (exploredEdges[eid] === 0) {
             exploredEdges[eid] = 1;
             exploredEdgeCount++;
@@ -218,10 +228,10 @@ export function runGraphBidirectionalAStar(
           nextNodeB[prev] = u;
           nextEdgeB[prev] = eid;
           const h = hToStart(prev);
-          const f = cand + h;
-          pqB.push(prev, f, h);
+          const key = cand - potential(prev);
+          pqB.push(prev, key, h);
 
-          collector.record(eid, u, prev, 1, 1.0, 1, cand, f);
+          collector.record(eid, u, prev, 1, 1.0, 1, cand, cand + h);
           if (exploredEdges[eid] === 0) {
             exploredEdges[eid] = 1;
             exploredEdgeCount++;

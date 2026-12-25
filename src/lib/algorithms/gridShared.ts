@@ -172,3 +172,56 @@ export function reconstructGridPath(
 export function getDiagonalPolicy(options: AlgorithmOptions): DiagonalPolicy {
   return options.diagonalPolicy ?? 'allow_single_corner';
 }
+
+export const PRIORITY_TIE_EPSILON = 1e-11;
+
+/**
+ * Floating-point-tolerant lexicographic heap comparator:
+ * compares primary priority (f or g), breaks near-ties by secondary tieBreak (h),
+ * and falls back to deterministic node index.
+ */
+export function compareHeapPriority(
+  a: { item: number; priority: number; tieBreak: number },
+  b: { item: number; priority: number; tieBreak: number }
+): number {
+  const scaleP = Math.max(1, Math.abs(a.priority), Math.abs(b.priority));
+  if (Math.abs(a.priority - b.priority) > PRIORITY_TIE_EPSILON * scaleP) {
+    return a.priority - b.priority;
+  }
+  const scaleT = Math.max(1, Math.abs(a.tieBreak), Math.abs(b.tieBreak));
+  if (Math.abs(a.tieBreak - b.tieBreak) > PRIORITY_TIE_EPSILON * scaleT) {
+    return a.tieBreak - b.tieBreak;
+  }
+  return a.item - b.item;
+}
+
+/**
+ * Returns the smallest positive finite walkable cell weight so scaled heuristics remain admissible
+ * even when every walkable cell has weight > 1 or < 1.
+ */
+export function getMinWalkableWeight(
+  cells: Uint8Array,
+  weights?: Float32Array
+): number {
+  if (!weights || weights.length !== cells.length) return 1.0;
+  let minW = Infinity;
+  for (let i = 0; i < cells.length; i++) {
+    if (cells[i] === 1) continue;
+    const w = weights[i];
+    if (Number.isFinite(w) && w > 0 && w < minW) {
+      minW = w;
+    }
+  }
+  return Number.isFinite(minW) ? minW : 1.0;
+}
+
+/**
+ * Ensures admissible grid heuristics: Manhattan for 4-dir, Octile for 8-dir (or Euclidean if requested).
+ */
+export function resolveAdmissibleGridHeuristic(
+  heuristic: AlgorithmOptions['heuristic'],
+  allowDiagonal: boolean
+): 'manhattan' | 'euclidean' | 'octile' {
+  if (heuristic === 'euclidean') return 'euclidean';
+  return allowDiagonal ? 'octile' : 'manhattan';
+}

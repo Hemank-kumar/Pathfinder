@@ -9,13 +9,16 @@ import {
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import { getHeuristic } from '@/lib/utils/heuristics';
 import {
+  compareHeapPriority,
   emptyGridResult,
   getDiagonalPolicy,
   getGridMovement,
+  getMinWalkableWeight,
   isDiagonalBlocked,
   isValidGridInput,
   nowMs,
   reconstructGridPath,
+  resolveAdmissibleGridHeuristic,
   resolveCellWeight,
   trivialGridResult,
 } from './gridShared';
@@ -41,18 +44,7 @@ export const weightedAStar: Algorithm = (
   }
 
   const inflationWeight = Math.max(1.0, options.heuristicWeight ?? 1.5);
-
-  let heuristicScale = 1.0;
-  if (weights) {
-    let minW = 1.0;
-    for (let i = 0; i < size; i++) {
-      const w = weights[i];
-      if (Number.isFinite(w) && w > 0 && w < minW) {
-        minW = w;
-      }
-    }
-    heuristicScale = minW;
-  }
+  const heuristicScale = getMinWalkableWeight(cells, weights);
 
   const steps: Step[] = [];
   const recordFull = (options.recordingLevel ?? 'full') === 'full';
@@ -63,14 +55,13 @@ export const weightedAStar: Algorithm = (
   const parents = new Int32Array(size).fill(-1);
   const closed = new Uint8Array(size);
 
-  const heuristicFn = getHeuristic(options.heuristic, options.allowDiagonal);
+  const heuristicFn = getHeuristic(
+    resolveAdmissibleGridHeuristic(options.heuristic, options.allowDiagonal),
+    options.allowDiagonal
+  );
   const startH = heuristicFn(start, end) * heuristicScale;
 
-  const pq = new PriorityQueue<number>((a, b) => {
-    if (a.priority !== b.priority) return a.priority - b.priority;
-    if (a.tieBreak !== b.tieBreak) return a.tieBreak - b.tieBreak;
-    return a.item - b.item;
-  });
+  const pq = new PriorityQueue<number>(compareHeapPriority);
   pq.push(startIndex, startH * inflationWeight, startH);
   if (recordFull) steps.push({ type: 'frontier', x: start.x, y: start.y });
 

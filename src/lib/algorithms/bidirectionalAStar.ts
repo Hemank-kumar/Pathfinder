@@ -9,21 +9,23 @@ import {
 import { getHeuristic } from '@/lib/utils/heuristics';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import {
+  compareHeapPriority,
   emptyGridResult,
   getDiagonalPolicy,
   getGridMovement,
+  getMinWalkableWeight,
   isDiagonalBlocked,
   isValidGridInput,
   nowMs,
+  resolveAdmissibleGridHeuristic,
   resolveCellWeight,
   trivialGridResult,
 } from './gridShared';
 
 /**
  * Bidirectional A* Search on grids.
- * Expands alternating heuristic-guided waves from BOTH Start and End
- * simultaneously using admissible Pohl stopping criterion:
- * stops when min(topF, topB) >= bestMu.
+ * Uses consistent balanced potentials p(v) = (h(v, target) - h(start, v)) / 2
+ * with keyF = gF + p(v) and keyB = gB - p(v), stopping when minKeyF + minKeyB >= bestMu.
  */
 export const bidirectionalAStar: Algorithm = (
   grid: GridData,
@@ -45,20 +47,17 @@ export const bidirectionalAStar: Algorithm = (
     return trivialGridResult(start, startTime);
   }
 
-  const heuristicFn = getHeuristic(options.heuristic, options.allowDiagonal);
-  let heuristicScale = 1.0;
-  if (weights) {
-    let minW = 1.0;
-    for (let i = 0; i < size; i++) {
-      const w = weights[i];
-      if (Number.isFinite(w) && w > 0 && w < minW) {
-        minW = w;
-      }
-    }
-    heuristicScale = minW;
-  }
-  const heuristic = (ax: number, ay: number, bx: number, by: number) =>
-    heuristicFn({ x: ax, y: ay }, { x: bx, y: by }) * heuristicScale;
+  const heuristicFn = getHeuristic(
+    resolveAdmissibleGridHeuristic(options.heuristic, options.allowDiagonal),
+    options.allowDiagonal
+  );
+  const heuristicScale = getMinWalkableWeight(cells, weights);
+  const hToEnd = (ax: number, ay: number) =>
+    heuristicFn({ x: ax, y: ay }, end) * heuristicScale;
+  const hToStart = (ax: number, ay: number) =>
+    heuristicFn(start, { x: ax, y: ay }) * heuristicScale;
+  const potential = (ax: number, ay: number) =>
+    (hToEnd(ax, ay) - hToStart(ax, ay)) * 0.5;
 
   const steps: Step[] = [];
   const recordFull = (options.recordingLevel ?? 'full') === 'full';
@@ -71,23 +70,16 @@ export const bidirectionalAStar: Algorithm = (
   const settledF = new Uint8Array(size);
   const settledB = new Uint8Array(size);
 
-  const cmp = (
-    a: { item: number; priority: number; tieBreak: number },
-    b: { item: number; priority: number; tieBreak: number }
-  ) => {
-    if (a.priority !== b.priority) return a.priority - b.priority;
-    if (a.tieBreak !== b.tieBreak) return a.tieBreak - b.tieBreak;
-    return a.item - b.item;
-  };
+  const pqF = new PriorityQueue<number>(compareHeapPriority);
+  const pqB = new PriorityQueue<number>(compareHeapPriority);
 
-  const pqF = new PriorityQueue<number>(cmp);
-  const pqB = new PriorityQueue<number>(cmp);
-
-  const h0 = heuristic(start.x, start.y, end.x, end.y);
+  const h0 = hToEnd(start.x, start.y);
+  const pStart = potential(start.x, start.y);
+  const pEnd = potential(end.x, end.y);
   gF[startIndex] = 0;
   gB[endIndex] = 0;
-  pqF.push(startIndex, h0, h0);
-  pqB.push(endIndex, h0, h0);
+  pqF.push(startIndex, pStart, h0);
+  pqB.push(endIndex, -pEnd, h0);
 
   if (recordFull) {
     steps.push({ type: 'frontier', x: start.x, y: start.y });
@@ -100,19 +92,33 @@ export const bidirectionalAStar: Algorithm = (
   let bestMu = Infinity;
   let meetNode = -1;
   let visitedCount = 0;
-  let turn = 0;
 
   while (!pqF.isEmpty() && !pqB.isEmpty()) {
+    while (!pqF.isEmpty()) {
+      const peek = pqF.peek();
+      if (peek !== undefined && settledF[peek]) {
+        pqF.pop();
+      } else {
+        break;
+      }
+    }
+    while (!pqB.isEmpty()) {
+      const peek = pqB.peek();
+      if (peek !== undefined && settledB[peek]) {
+        pqB.pop();
+      } else {
+        break;
+      }
+    }
+    if (pqF.isEmpty() || pqB.isEmpty()) break;
+
     const topF = pqF.peekPriority() ?? Infinity;
     const topB = pqB.peekPriority() ?? Infinity;
-    if (Math.min(topF, topB) >= bestMu) {
+    if (topF + topB >= bestMu) {
       break;
     }
 
-    // Alternate symmetrically so Start and End waves expand together visibly
-    const expandForward =
-      topF < bestMu && (turn % 2 === 0 || topB >= bestMu);
-    turn++;
+    const expandForward = topF <= topB;
 
     if (expandForward) {
       const u = pqF.pop()!;
@@ -147,11 +153,13 @@ export const bidirectionalAStar: Algorithm = (
 
         const candG = gF[u] + moveCosts[i] * cellW;
         if (candG < gF[v]) {
+          const isNew = gF[v] === Infinity;
           gF[v] = candG;
           parentF[v] = u;
-          const h = heuristic(nextX, nextY, end.x, end.y);
-          pqF.push(v, candG + h, h);
-          if (recordFull) steps.push({ type: 'frontier', x: nextX, y: nextY });
+          const h = hToEnd(nextX, nextY);
+          const key = candG + potential(nextX, nextY);
+          pqF.push(v, key, h);
+          if (isNew && recordFull) steps.push({ type: 'frontier', x: nextX, y: nextY });
 
           if (gB[v] < Infinity && candG + gB[v] < bestMu) {
             bestMu = candG + gB[v];
@@ -194,11 +202,13 @@ export const bidirectionalAStar: Algorithm = (
 
         const candG = gB[u] + moveCosts[i] * uWeight;
         if (candG < gB[v]) {
+          const isNew = gB[v] === Infinity;
           gB[v] = candG;
           parentB[v] = u;
-          const h = heuristic(nextX, nextY, start.x, start.y);
-          pqB.push(v, candG + h, h);
-          if (recordFull) steps.push({ type: 'frontier', x: nextX, y: nextY });
+          const h = hToStart(nextX, nextY);
+          const key = candG - potential(nextX, nextY);
+          pqB.push(v, key, h);
+          if (isNew && recordFull) steps.push({ type: 'frontier', x: nextX, y: nextY });
 
           if (gF[v] < Infinity && gF[v] + candG < bestMu) {
             bestMu = gF[v] + candG;

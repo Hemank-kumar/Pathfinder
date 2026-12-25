@@ -1111,7 +1111,7 @@ export const useSimStore = create<SimState>((set, get) => ({
   algorithm: 'astar',
   algorithmOptions: {
     allowDiagonal: true,
-    heuristic: 'euclidean',
+    heuristic: 'octile',
   },
   setAlgorithm: (algorithm) => set({ algorithm }),
   setAlgorithmOptions: (opts) =>

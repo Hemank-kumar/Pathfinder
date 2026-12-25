@@ -167,7 +167,9 @@ export const bidirectionalBfs: Algorithm = (
       const stepDx = Math.abs(pt.x - prev.x);
       const stepDy = Math.abs(pt.y - prev.y);
       const isDiag = stepDx !== 0 && stepDy !== 0;
-      pathLength += isDiag ? moveCosts[4] ?? Math.SQRT2 : 1;
+      const stepCost = isDiag ? moveCosts[4] ?? Math.SQRT2 : 1;
+      const cellW = resolveCellWeight(weights, idx) ?? 1;
+      pathLength += stepCost * cellW;
     }
   }
 

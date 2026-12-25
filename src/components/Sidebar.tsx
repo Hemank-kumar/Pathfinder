@@ -577,15 +577,15 @@ export function Sidebar() {
                 value={algorithm}
                 onChange={(e) => setAlgorithm(e.target.value as AlgorithmId)}
                 options={[
-                  { value: 'astar', label: 'A* Search (Heuristic Directed)' },
-                  { value: 'dijkstra', label: "Dijkstra's Algorithm (Uniform Cost)" },
-                  { value: 'bfs', label: 'Breadth-First Search (Unweighted)' },
-                  { value: 'weighted_astar', label: 'Weighted A* (Bounded 1.5x)' },
-                  { value: 'greedy', label: 'Greedy Best-First' },
-                  { value: 'dfs', label: 'Depth-First Search (DFS)' },
-                  { value: 'bidirectional_astar', label: 'Bidirectional A* (Start ⇄ End)' },
-                  { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra (Start ⇄ End)' },
-                  { value: 'bidirectional_bfs', label: 'Bidirectional BFS (Start ⇄ End)' },
+                  { value: 'astar', label: 'A* Search (Heuristic Directed, Optimal)' },
+                  { value: 'dijkstra', label: "Dijkstra's Algorithm (Uniform Cost, Optimal)" },
+                  { value: 'bfs', label: 'Breadth-First Search (Unweighted, Equal-Cost Optimal Only)' },
+                  { value: 'weighted_astar', label: 'Weighted A* (Bounded 1.5x, Suboptimal)' },
+                  { value: 'greedy', label: 'Greedy Best-First (Not Optimal)' },
+                  { value: 'dfs', label: 'Depth-First Search (DFS, Not Optimal)' },
+                  { value: 'bidirectional_astar', label: 'Bidirectional A* (Start ⇄ End, Optimal)' },
+                  { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra (Start ⇄ End, Optimal)' },
+                  { value: 'bidirectional_bfs', label: 'Bidirectional BFS (Equal-Cost Optimal Only)' },
                 ]}
               />
             )}
@@ -695,18 +695,18 @@ export function Sidebar() {
                           setCompareAlgorithm(e.target.value as GraphAlgorithmId)
                         }
                         options={[
-                          { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra (All Streets)' },
-                          { value: 'bidirectional_astar', label: 'Bidirectional A* (Start + End)' },
-                          { value: 'dijkstra', label: "Dijkstra's (Omnidirectional)" },
-                          { value: 'astar', label: 'A* (Heuristic Directed)' },
-                          { value: 'weighted_astar', label: 'Weighted A* (1.5x)' },
-                          { value: 'yens_k_shortest', label: "Yen's K-Shortest (Top 3)" },
+                          { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra (Optimal)' },
+                          { value: 'bidirectional_astar', label: 'Bidirectional A* (Start + End, Optimal)' },
+                          { value: 'dijkstra', label: "Dijkstra's (Omnidirectional, Optimal)" },
+                          { value: 'astar', label: 'A* (Heuristic Directed, Optimal)' },
+                          { value: 'weighted_astar', label: 'Weighted A* (1.5x, Suboptimal)' },
+                          { value: 'yens_k_shortest', label: "Yen's K-Shortest (Top 3, Optimal)" },
                           { value: 'lpa_star', label: 'LPA* (Incremental Optimal)' },
                           { value: 'd_star_lite', label: 'D* Lite (Backward Optimal)' },
-                          { value: 'greedy', label: 'Greedy Best-First' },
-                          { value: 'bidirectional_bfs', label: 'Bidirectional BFS' },
-                          { value: 'bfs', label: 'BFS (Breadth-First)' },
-                          { value: 'dfs', label: 'DFS (Depth-First)' },
+                          { value: 'greedy', label: 'Greedy Best-First (Not Optimal)' },
+                          { value: 'bidirectional_bfs', label: 'Bidirectional BFS (Equal-Cost Only)' },
+                          { value: 'bfs', label: 'BFS (Equal-Cost Optimal Only)' },
+                          { value: 'dfs', label: 'DFS (Not Optimal)' },
                         ]}
                       />
                     </div>

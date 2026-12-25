@@ -9,6 +9,7 @@ import {
 import { haversineDistanceMeters } from '@/lib/data/geo';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import { EventCollector, GraphCostMode, GraphRun } from './types';
+import { compareHeapPriority } from '../gridShared';
 import {
   createEmptyGraphRun,
   createTrivialGraphRun,
@@ -39,11 +40,7 @@ function runTurnAwareAStar(
   const visitedNodes = new Uint8Array(graph.nodeCount);
   const exploredEdges = new Uint8Array(graph.edgeCount);
 
-  const pq = new PriorityQueue<number>((a, b) => {
-    if (a.priority !== b.priority) return a.priority - b.priority;
-    if (a.tieBreak !== b.tieBreak) return a.tieBreak - b.tieBreak;
-    return a.item - b.item;
-  });
+  const pq = new PriorityQueue<number>(compareHeapPriority);
 
   let visitedNodeCount = 1;
   visitedNodes[startNode] = 1;
@@ -253,11 +250,7 @@ export function runGraphAStar(
   const visited = new Uint8Array(graph.nodeCount);
   const exploredEdges = new Uint8Array(graph.edgeCount);
 
-  const pq = new PriorityQueue<number>((a, b) => {
-    if (a.priority !== b.priority) return a.priority - b.priority;
-    if (a.tieBreak !== b.tieBreak) return a.tieBreak - b.tieBreak;
-    return a.item - b.item;
-  });
+  const pq = new PriorityQueue<number>(compareHeapPriority);
 
   const startH = computeHeuristic(startNode);
   gScore[startNode] = 0;

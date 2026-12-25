@@ -8,6 +8,7 @@ import {
 } from './types';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import {
+  compareHeapPriority,
   emptyGridResult,
   getDiagonalPolicy,
   getGridMovement,
@@ -49,11 +50,8 @@ export const bidirectionalDijkstra: Algorithm = (
   const settledF = new Uint8Array(size);
   const settledB = new Uint8Array(size);
 
-  const cmp = (a: { item: number; priority: number }, b: { item: number; priority: number }) =>
-    a.priority !== b.priority ? a.priority - b.priority : a.item - b.item;
-
-  const pqF = new PriorityQueue<number>(cmp);
-  const pqB = new PriorityQueue<number>(cmp);
+  const pqF = new PriorityQueue<number>(compareHeapPriority);
+  const pqB = new PriorityQueue<number>(compareHeapPriority);
 
   distF[startIndex] = 0;
   distB[endIndex] = 0;
@@ -73,6 +71,24 @@ export const bidirectionalDijkstra: Algorithm = (
   let visitedCount = 0;
 
   while (!pqF.isEmpty() && !pqB.isEmpty()) {
+    while (!pqF.isEmpty()) {
+      const peek = pqF.peek();
+      if (peek !== undefined && settledF[peek]) {
+        pqF.pop();
+      } else {
+        break;
+      }
+    }
+    while (!pqB.isEmpty()) {
+      const peek = pqB.peek();
+      if (peek !== undefined && settledB[peek]) {
+        pqB.pop();
+      } else {
+        break;
+      }
+    }
+    if (pqF.isEmpty() || pqB.isEmpty()) break;
+
     const topF = pqF.peekPriority() ?? Infinity;
     const topB = pqB.peekPriority() ?? Infinity;
     if (topF + topB >= bestMu) {

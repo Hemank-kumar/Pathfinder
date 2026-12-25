@@ -5,6 +5,7 @@ import {
   isEdgeAllowedForProfile,
 } from '@/lib/data/buildGraph';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
+import { compareHeapPriority } from '../gridShared';
 import { EventCollector, GraphCostMode, GraphRun } from './types';
 import { nowMs, resolveEdgeCost } from './graphShared';
 
@@ -42,17 +43,10 @@ export function runTurnAwareBidirectionalWeighted(
   const visitedNodes = new Uint8Array(graph.nodeCount);
   const exploredEdges = new Uint8Array(graph.edgeCount);
 
-  const cmp = (
-    a: { item: number; priority: number; tieBreak: number },
-    b: { item: number; priority: number; tieBreak: number }
-  ) => {
-    if (a.priority !== b.priority) return a.priority - b.priority;
-    if (a.tieBreak !== b.tieBreak) return a.tieBreak - b.tieBreak;
-    return a.item - b.item;
-  };
-
-  const pqF = new PriorityQueue<number>(cmp);
-  const pqB = new PriorityQueue<number>(cmp);
+  const pqF = new PriorityQueue<number>(compareHeapPriority);
+  const pqB = new PriorityQueue<number>(compareHeapPriority);
+  const pot = (nodeId: number): number =>
+    useHeuristic ? (heuristicF!(nodeId) - heuristicB!(nodeId)) * 0.5 : 0;
 
   visitedNodes[startNode] = 1;
   visitedNodes[endNode] = 1;
@@ -80,9 +74,9 @@ export function runTurnAwareBidirectionalWeighted(
     if (cost < gF[e]) {
       gF[e] = cost;
       const h = heuristicF ? heuristicF(v) : 0;
-      const f = cost + h;
-      pqF.push(e, f, h);
-      collector.record(e, startNode, v, 1, 1.0, 0, cost, f);
+      const key = cost + pot(v);
+      pqF.push(e, key, h);
+      collector.record(e, startNode, v, 1, 1.0, 0, cost, cost + h);
       if (exploredEdges[e] === 0) {
         exploredEdges[e] = 1;
         exploredEdgeCount++;
@@ -111,9 +105,9 @@ export function runTurnAwareBidirectionalWeighted(
       if (cost < gB[e]) {
         gB[e] = cost;
         const h = heuristicB ? heuristicB(prev) : 0;
-        const f = cost + h;
-        pqB.push(e, f, h);
-        collector.record(e, endNode, prev, 1, 1.0, 1, cost, f);
+        const key = cost - pot(prev);
+        pqB.push(e, key, h);
+        collector.record(e, endNode, prev, 1, 1.0, 1, cost, cost + h);
         if (exploredEdges[e] === 0) {
           exploredEdges[e] = 1;
           exploredEdgeCount++;
@@ -129,22 +123,35 @@ export function runTurnAwareBidirectionalWeighted(
     }
   }
 
-  let turn = 0;
   while (!pqF.isEmpty() && !pqB.isEmpty()) {
+    while (!pqF.isEmpty()) {
+      const peek = pqF.peek();
+      if (peek !== undefined && settledF[peek]) {
+        pqF.pop();
+      } else {
+        break;
+      }
+    }
+    while (!pqB.isEmpty()) {
+      const peek = pqB.peek();
+      if (peek !== undefined && settledB[peek]) {
+        pqB.pop();
+      } else {
+        break;
+      }
+    }
+    if (pqF.isEmpty() || pqB.isEmpty()) break;
+
     const topF = pqF.peekPriority() ?? Infinity;
     const topB = pqB.peekPriority() ?? Infinity;
 
-    // Stopping condition guarantees optimality:
-    // - Bidirectional Dijkstra: min_g_forward + min_g_reverse >= best_path_cost
-    // - Bidirectional A* (front-to-end): min(min_f_forward, min_f_reverse) >= best_path_cost
-    if (useHeuristic ? Math.min(topF, topB) >= bestMu : topF + topB >= bestMu) {
+    // With consistent balanced potentials (or zero potentials for Dijkstra),
+    // keyF(e) + keyB(e') cancels at any meeting junction u: stop iff topF + topB >= bestMu.
+    if (topF + topB >= bestMu) {
       break;
     }
 
-    const expandForward = useHeuristic
-      ? topF < bestMu && (turn % 2 === 0 || topB >= bestMu)
-      : topF <= topB;
-    turn++;
+    const expandForward = topF <= topB;
 
     if (expandForward) {
       const eF = pqF.pop()!;
@@ -193,19 +200,12 @@ export function runTurnAwareBidirectionalWeighted(
           gF[nextEdge] = cand;
           parentEdgeF[nextEdge] = eF;
           const h = heuristicF ? heuristicF(v) : 0;
-          const f = cand + h;
-          pqF.push(nextEdge, f, h);
-          collector.record(nextEdge, u, v, 1, 1.0, 0, cand, f);
+          const key = cand + pot(v);
+          pqF.push(nextEdge, key, h);
+          collector.record(nextEdge, u, v, 1, 1.0, 0, cand, cand + h);
           if (exploredEdges[nextEdge] === 0) {
             exploredEdges[nextEdge] = 1;
             exploredEdgeCount++;
-          }
-          if (gB[nextEdge] < Infinity && cand + gB[nextEdge] < bestMu) {
-            bestMu = cand + gB[nextEdge];
-            meetEdgeF = eF;
-            meetEdgeB = nextEdge;
-            meetingNode = u;
-            meetingEdge = nextEdge;
           }
         }
       }
@@ -257,19 +257,12 @@ export function runTurnAwareBidirectionalWeighted(
             gB[prevEdge] = cand;
             childEdgeB[prevEdge] = eB;
             const h = heuristicB ? heuristicB(prevNode) : 0;
-            const f = cand + h;
-            pqB.push(prevEdge, f, h);
-            collector.record(prevEdge, u, prevNode, 1, 1.0, 1, cand, f);
+            const key = cand - pot(prevNode);
+            pqB.push(prevEdge, key, h);
+            collector.record(prevEdge, u, prevNode, 1, 1.0, 1, cand, cand + h);
             if (exploredEdges[prevEdge] === 0) {
               exploredEdges[prevEdge] = 1;
               exploredEdgeCount++;
-            }
-            if (gF[prevEdge] < Infinity && gF[prevEdge] + cand < bestMu) {
-              bestMu = gF[prevEdge] + cand;
-              meetEdgeF = prevEdge;
-              meetEdgeB = eB;
-              meetingNode = u;
-              meetingEdge = eB;
             }
           }
         }
