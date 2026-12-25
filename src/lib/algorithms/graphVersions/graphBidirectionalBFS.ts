@@ -1,15 +1,27 @@
 import { RecordingLevel, TravelProfile } from '@/domain/types';
-import { RoadGraph, areNodesReachableUndirected } from '@/lib/data/buildGraph';
-import { EventCollector, GraphCostMode, GraphRun } from './types';
 import {
+  RoadGraph,
+  areNodesReachableUndirected,
+  getEdgeSpeedForProfile,
+} from '@/lib/data/buildGraph';
+import {
+  CandidateRouteSnapshot,
+  EventCollector,
+  GraphCostMode,
+  GraphRun,
+  GraphSearchOptions,
+  MeetingEventSnapshot,
+} from './types';
+import {
+  buildBidirectionalCandidateSnapshot,
   createEmptyGraphRun,
   createTrivialGraphRun,
   getNeighborEdgesForProfile,
   getReverseEdgesForProfile,
   isValidGraphQuery,
   nowMs,
+  runExtendedPostOptimalitySweep,
 } from './graphShared';
-import { getEdgeSpeedForProfile } from '@/lib/data/buildGraph';
 
 export function runGraphBidirectionalBFS(
   graph: RoadGraph,
@@ -17,22 +29,38 @@ export function runGraphBidirectionalBFS(
   endNode: number,
   mode: GraphCostMode = 'shortest',
   profile: TravelProfile = 'driving',
-  recordingLevel: RecordingLevel = 'full'
+  recordingLevel: RecordingLevel = 'full',
+  options?: GraphSearchOptions
 ): GraphRun {
   const startTime = nowMs();
+  const explorationMode = options?.explorationMode ?? 'efficient';
+  const balancedLayers =
+    options?.balancedBidirectional ?? explorationMode === 'deep';
 
   if (!isValidGraphQuery(graph, startNode, endNode)) {
     return createEmptyGraphRun(mode, nowMs() - startTime, profile);
   }
   if (startNode === endNode) {
-    return createTrivialGraphRun(startNode, mode, startTime, profile);
+    return {
+      ...createTrivialGraphRun(startNode, mode, startTime, profile),
+      explorationDirection: 'bidirectional',
+      explorationMode,
+      meetingNode: startNode,
+      meetingEdge: -1,
+    };
   }
   if (
     graph.componentIds &&
     graph.componentIds.length === graph.nodeCount &&
     !areNodesReachableUndirected(graph, startNode, endNode)
   ) {
-    return createEmptyGraphRun(mode, nowMs() - startTime, profile);
+    return {
+      ...createEmptyGraphRun(mode, nowMs() - startTime, profile),
+      explorationDirection: 'bidirectional',
+      explorationMode,
+      meetingNode: -1,
+      meetingEdge: -1,
+    };
   }
 
   const collector = new EventCollector(
@@ -41,6 +69,8 @@ export function runGraphBidirectionalBFS(
   );
   const visitedF = new Uint8Array(graph.nodeCount);
   const visitedB = new Uint8Array(graph.nodeCount);
+  const distF = new Int32Array(graph.nodeCount).fill(-1);
+  const distB = new Int32Array(graph.nodeCount).fill(-1);
   const parentNodeF = new Int32Array(graph.nodeCount).fill(-1);
   const parentEdgeF = new Int32Array(graph.nodeCount).fill(-1);
   const nextNodeB = new Int32Array(graph.nodeCount).fill(-1);
@@ -51,14 +81,59 @@ export function runGraphBidirectionalBFS(
   let frontierB: number[] = [endNode];
   visitedF[startNode] = 1;
   visitedB[endNode] = 1;
+  distF[startNode] = 0;
+  distB[endNode] = 0;
 
   let visitedNodeCount = 0;
   let exploredEdgeCount = 0;
+  let forwardExploredCount = 0;
+  let reverseExploredCount = 0;
+  let bestHops = Infinity;
   let meetNode = -1;
   let meetEdge = -1;
+  let layerTurn = 0;
 
-  while (frontierF.length > 0 && frontierB.length > 0 && meetNode === -1) {
-    const expandForward = frontierF.length <= frontierB.length;
+  const candidateRoutes: CandidateRouteSnapshot[] = [];
+  const meetingEvents: MeetingEventSnapshot[] = [];
+
+  const recordCandidate = (
+    mNode: number,
+    mEdge: number,
+    hops: number,
+    improved: boolean
+  ) => {
+    if (meetingEvents.length < 80) {
+      meetingEvents.push({
+        eventIndex: collector.count,
+        nodeId: mNode,
+        edgeId: mEdge,
+        cost: hops,
+        improved,
+      });
+    }
+    if (improved && candidateRoutes.length < 24) {
+      const snap = buildBidirectionalCandidateSnapshot({
+        graph,
+        startNode,
+        endNode,
+        meetNode: mNode,
+        parentNodeF,
+        parentEdgeF,
+        nextNodeB,
+        nextEdgeB,
+        profile,
+        cost: hops,
+        eventIndex: collector.count,
+      });
+      if (snap) candidateRoutes.push(snap);
+    }
+  };
+
+  while (frontierF.length > 0 && frontierB.length > 0 && !Number.isFinite(bestHops)) {
+    const expandForward = balancedLayers
+      ? layerTurn % 2 === 0
+      : frontierF.length <= frontierB.length;
+    layerTurn++;
     const layer = expandForward ? frontierF : frontierB;
     const nextLayer: number[] = [];
 
@@ -68,50 +143,108 @@ export function runGraphBidirectionalBFS(
 
       if (expandForward) {
         if (parentEdgeF[u] !== -1) {
-          collector.record(parentEdgeF[u], parentNodeF[u], u, 0, 1.0, 0);
+          collector.record(parentEdgeF[u], parentNodeF[u], u, 0, 1.0, 0, distF[u], distF[u]);
+          forwardExploredCount++;
         }
         getNeighborEdgesForProfile(graph, u, profile, (v, eid) => {
-          if (meetNode !== -1 || visitedF[v]) return;
+          if (visitedF[v]) return;
           visitedF[v] = 1;
+          distF[v] = distF[u] + 1;
           parentNodeF[v] = u;
           parentEdgeF[v] = eid;
           nextLayer.push(v);
-          collector.record(eid, u, v, 1, 1.0, 0);
+          collector.record(eid, u, v, 1, 1.0, 0, distF[v], distF[v]);
           if (exploredEdges[eid] === 0) {
             exploredEdges[eid] = 1;
             exploredEdgeCount++;
           }
           if (visitedB[v]) {
-            meetNode = v;
-            meetEdge = eid;
+            const totalHops = distF[v] + distB[v];
+            if (totalHops < bestHops) {
+              bestHops = totalHops;
+              meetNode = v;
+              meetEdge = eid;
+              recordCandidate(v, eid, totalHops, true);
+            } else {
+              recordCandidate(v, eid, totalHops, false);
+            }
           }
         });
       } else {
         if (nextEdgeB[u] !== -1) {
-          collector.record(nextEdgeB[u], nextNodeB[u], u, 0, 1.0, 1);
+          collector.record(nextEdgeB[u], nextNodeB[u], u, 0, 1.0, 1, distB[u], distB[u]);
+          reverseExploredCount++;
         }
         getReverseEdgesForProfile(graph, u, profile, (prev, eid) => {
-          if (meetNode !== -1 || visitedB[prev]) return;
+          if (visitedB[prev]) return;
           visitedB[prev] = 1;
+          distB[prev] = distB[u] + 1;
           nextNodeB[prev] = u;
           nextEdgeB[prev] = eid;
           nextLayer.push(prev);
-          collector.record(eid, u, prev, 1, 1.0, 1);
+          collector.record(eid, u, prev, 1, 1.0, 1, distB[prev], distB[prev]);
           if (exploredEdges[eid] === 0) {
             exploredEdges[eid] = 1;
             exploredEdgeCount++;
           }
           if (visitedF[prev]) {
-            meetNode = prev;
-            meetEdge = eid;
+            const totalHops = distF[prev] + distB[prev];
+            if (totalHops < bestHops) {
+              bestHops = totalHops;
+              meetNode = prev;
+              meetEdge = eid;
+              recordCandidate(prev, eid, totalHops, true);
+            } else {
+              recordCandidate(prev, eid, totalHops, false);
+            }
           }
         });
       }
-      if (meetNode !== -1) break;
+
+      // In efficient mode we can break once a valid layer intersection is found; in deep mode finish the symmetric layer!
+      if (!balancedLayers && meetNode !== -1) break;
     }
 
     if (expandForward) frontierF = nextLayer;
     else frontierB = nextLayer;
+  }
+
+  const optimalEstablishedAtEvent = collector.count;
+  if (candidateRoutes.length > 0) {
+    candidateRoutes[candidateRoutes.length - 1].isOptimalProof = true;
+  }
+
+  let extendedExplorationStartEvent: number | undefined;
+  if (
+    explorationMode === 'deep' &&
+    meetNode !== -1 &&
+    (options?.extendedExplorationPercent ?? 0) > 0
+  ) {
+    extendedExplorationStartEvent = collector.count;
+    const extF = runExtendedPostOptimalitySweep({
+      graph,
+      profile,
+      collector,
+      exploredEdges,
+      visitedNodes: new Uint8Array(visitedF),
+      seedFrontier: frontierF.length > 0 ? frontierF : [meetNode],
+      extendedPercent: (options?.extendedExplorationPercent ?? 0) * 0.5,
+      direction: 0,
+    });
+    const extB = runExtendedPostOptimalitySweep({
+      graph,
+      profile,
+      collector,
+      exploredEdges,
+      visitedNodes: new Uint8Array(visitedB),
+      seedFrontier: frontierB.length > 0 ? frontierB : [meetNode],
+      extendedPercent: (options?.extendedExplorationPercent ?? 0) * 0.5,
+      direction: 1,
+    });
+    visitedNodeCount += extF.addedVisitedNodes + extB.addedVisitedNodes;
+    exploredEdgeCount += extF.addedExploredEdges + extB.addedExploredEdges;
+    forwardExploredCount += extF.addedExploredEdges;
+    reverseExploredCount += extB.addedExploredEdges;
   }
 
   const finishedEvents = collector.finish();
@@ -123,14 +256,19 @@ export function runGraphBidirectionalBFS(
       found: false,
       visitedNodeCount,
       exploredEdgeCount,
+      forwardExploredCount,
+      reverseExploredCount,
       distanceMeters: 0,
       travelTimeSeconds: 0,
       runtimeMs: nowMs() - startTime,
       mode,
       profile,
       explorationDirection: 'bidirectional',
+      explorationMode,
       meetingNode: -1,
       meetingEdge: -1,
+      candidateRoutes,
+      meetingEvents,
     };
   }
 
@@ -175,13 +313,20 @@ export function runGraphBidirectionalBFS(
     found: true,
     visitedNodeCount,
     exploredEdgeCount,
+    forwardExploredCount,
+    reverseExploredCount,
     distanceMeters,
     travelTimeSeconds,
     runtimeMs: nowMs() - startTime,
     mode,
     profile,
     explorationDirection: 'bidirectional',
+    explorationMode,
     meetingNode: meetNode,
     meetingEdge: meetEdge,
+    optimalEstablishedAtEvent,
+    extendedExplorationStartEvent,
+    candidateRoutes,
+    meetingEvents,
   };
 }

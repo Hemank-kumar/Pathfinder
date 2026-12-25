@@ -62,49 +62,7 @@ export function TopBar() {
           ))}
         </div>
 
-        {/* Links to Labs, Datasets & Design System */}
-        <Link
-          href="/sandbox"
-          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden sm:block"
-        >
-          Grid Lab
-        </Link>
-        <Link
-          href="/compare"
-          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden sm:block"
-        >
-          Compare
-        </Link>
-        <Link
-          href="/benchmark"
-          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden md:block"
-        >
-          Benchmark
-        </Link>
-        <Link
-          href="/scenarios"
-          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden lg:block"
-        >
-          Scenarios
-        </Link>
-        <Link
-          href="/analysis"
-          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden xl:block"
-        >
-          Analysis
-        </Link>
-        <Link
-          href="/learn"
-          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden lg:block"
-        >
-          Learn
-        </Link>
-        <Link
-          href="/datasets"
-          className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden sm:block"
-        >
-          Datasets
-        </Link>
+        {/* Links to Design System (Workspace navigation lives in HomeWorkspaceStrip) */}
         <Link
           href="/design"
           className="text-xs text-fg-subtle hover:text-fg px-2 py-1 rounded transition-colors hidden md:block"

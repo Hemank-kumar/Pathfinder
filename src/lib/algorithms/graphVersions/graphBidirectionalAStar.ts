@@ -3,13 +3,20 @@ import {
   RoadGraph,
   areNodesReachableUndirected,
   getEdgeSpeedForProfile,
-  getProfileMaxSpeedMs,
 } from '@/lib/data/buildGraph';
 import { haversineDistanceMeters } from '@/lib/data/geo';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import { compareHeapPriority } from '../gridShared';
-import { EventCollector, GraphCostMode, GraphRun } from './types';
 import {
+  CandidateRouteSnapshot,
+  EventCollector,
+  GraphCostMode,
+  GraphRun,
+  GraphSearchOptions,
+  MeetingEventSnapshot,
+} from './types';
+import {
+  buildBidirectionalCandidateSnapshot,
   createEmptyGraphRun,
   createTrivialGraphRun,
   getNeighborEdgesForProfile,
@@ -17,6 +24,8 @@ import {
   isValidGraphQuery,
   nowMs,
   resolveEdgeCost,
+  resolveGraphMaxSpeedMs,
+  runExtendedPostOptimalitySweep,
 } from './graphShared';
 import { runTurnAwareBidirectionalWeighted } from './graphBidirectionalTurnAware';
 
@@ -24,7 +33,8 @@ import { runTurnAwareBidirectionalWeighted } from './graphBidirectionalTurnAware
  * Bidirectional A* Search for RoadGraph.
  * Simultaneously explores streets outward from both Start (forward) and Destination (reverse)
  * using consistent balanced potentials p(v) = (h(v, target) - h(start, v)) / 2:
- * keyF = gF + p(v), keyB = gB - p(v), stopping when minKeyF + minKeyB >= best_path_cost.
+ * keyF = gF + p(v), keyB = gB - p(v), expanding smaller min-key side and stopping only once
+ * minKeyF + minKeyB >= best_path_cost.
  */
 export function runGraphBidirectionalAStar(
   graph: RoadGraph,
@@ -32,14 +42,17 @@ export function runGraphBidirectionalAStar(
   endNode: number,
   mode: GraphCostMode = 'shortest',
   profile: TravelProfile = 'driving',
-  recordingLevel: RecordingLevel = 'full'
+  recordingLevel: RecordingLevel = 'full',
+  options?: GraphSearchOptions
 ): GraphRun {
   const startTime = nowMs();
+  const explorationMode = options?.explorationMode ?? 'efficient';
 
   if (!isValidGraphQuery(graph, startNode, endNode)) {
     return {
       ...createEmptyGraphRun(mode, nowMs() - startTime, profile),
       explorationDirection: 'bidirectional',
+      explorationMode,
       meetingNode: -1,
       meetingEdge: -1,
     };
@@ -48,6 +61,7 @@ export function runGraphBidirectionalAStar(
     return {
       ...createTrivialGraphRun(startNode, mode, startTime, profile),
       explorationDirection: 'bidirectional',
+      explorationMode,
       meetingNode: startNode,
       meetingEdge: -1,
     };
@@ -60,6 +74,7 @@ export function runGraphBidirectionalAStar(
     return {
       ...createEmptyGraphRun(mode, nowMs() - startTime, profile),
       explorationDirection: 'bidirectional',
+      explorationMode,
       meetingNode: -1,
       meetingEdge: -1,
     };
@@ -70,14 +85,7 @@ export function runGraphBidirectionalAStar(
   const endLat = graph.nodeLats[endNode];
   const endLng = graph.nodeLngs[endNode];
 
-  let maxSpeed = getProfileMaxSpeedMs(graph, profile);
-  if (mode === 'fastest' && profile === 'driving') {
-    for (let i = 0; i < graph.speeds.length; i++) {
-      if (Number.isFinite(graph.speeds[i]) && graph.speeds[i] > maxSpeed) {
-        maxSpeed = graph.speeds[i];
-      }
-    }
-  }
+  const maxSpeed = resolveGraphMaxSpeedMs(graph, profile);
 
   const hToEnd = (node: number): number => {
     const d = haversineDistanceMeters(graph.nodeLats[node], graph.nodeLngs[node], endLat, endLng);
@@ -103,7 +111,8 @@ export function runGraphBidirectionalAStar(
       profile,
       recordingLevel,
       hToEnd,
-      hToStart
+      hToStart,
+      options
     );
   }
 
@@ -137,6 +146,38 @@ export function runGraphBidirectionalAStar(
   let meetEdge = -1;
   let visitedNodeCount = 0;
   let exploredEdgeCount = 0;
+  let forwardExploredCount = 0;
+  let reverseExploredCount = 0;
+  const candidateRoutes: CandidateRouteSnapshot[] = [];
+  const meetingEvents: MeetingEventSnapshot[] = [];
+
+  const recordMeeting = (mNode: number, mEdge: number, candCost: number, improved: boolean) => {
+    if (meetingEvents.length < 80) {
+      meetingEvents.push({
+        eventIndex: collector.count,
+        nodeId: mNode,
+        edgeId: mEdge,
+        cost: candCost,
+        improved,
+      });
+    }
+    if (improved && explorationMode !== 'efficient' && candidateRoutes.length < 24) {
+      const snap = buildBidirectionalCandidateSnapshot({
+        graph,
+        startNode,
+        endNode,
+        meetNode: mNode,
+        parentNodeF,
+        parentEdgeF,
+        nextNodeB,
+        nextEdgeB,
+        profile,
+        cost: candCost,
+        eventIndex: collector.count,
+      });
+      if (snap) candidateRoutes.push(snap);
+    }
+  };
 
   while (!pqF.isEmpty() && !pqB.isEmpty()) {
     while (!pqF.isEmpty()) {
@@ -172,11 +213,19 @@ export function runGraphBidirectionalAStar(
       if (parentEdgeF[u] !== -1) {
         const hs = hToEnd(u);
         collector.record(parentEdgeF[u], parentNodeF[u], u, 0, 1.0, 0, gF[u], gF[u] + hs);
+        forwardExploredCount++;
       }
-      if (settledB[u] && gF[u] + gB[u] < bestMu) {
-        bestMu = gF[u] + gB[u];
-        meetNode = u;
-        meetEdge = nextEdgeB[u] !== -1 ? nextEdgeB[u] : parentEdgeF[u];
+      if (settledB[u]) {
+        const cand = gF[u] + gB[u];
+        const edgeHint = nextEdgeB[u] !== -1 ? nextEdgeB[u] : parentEdgeF[u];
+        if (cand < bestMu) {
+          bestMu = cand;
+          meetNode = u;
+          meetEdge = edgeHint;
+          recordMeeting(u, edgeHint, cand, true);
+        } else {
+          recordMeeting(u, edgeHint, cand, false);
+        }
       }
 
       getNeighborEdgesForProfile(graph, u, profile, (v, eid, len, spd) => {
@@ -196,10 +245,16 @@ export function runGraphBidirectionalAStar(
             exploredEdges[eid] = 1;
             exploredEdgeCount++;
           }
-          if (gB[v] < Infinity && cand + gB[v] < bestMu) {
-            bestMu = cand + gB[v];
-            meetNode = v;
-            meetEdge = eid;
+          if (gB[v] < Infinity) {
+            const total = cand + gB[v];
+            if (total < bestMu) {
+              bestMu = total;
+              meetNode = v;
+              meetEdge = eid;
+              recordMeeting(v, eid, total, true);
+            } else {
+              recordMeeting(v, eid, total, false);
+            }
           }
         }
       });
@@ -212,11 +267,19 @@ export function runGraphBidirectionalAStar(
       if (nextEdgeB[u] !== -1) {
         const hs = hToStart(u);
         collector.record(nextEdgeB[u], nextNodeB[u], u, 0, 1.0, 1, gB[u], gB[u] + hs);
+        reverseExploredCount++;
       }
-      if (settledF[u] && gF[u] + gB[u] < bestMu) {
-        bestMu = gF[u] + gB[u];
-        meetNode = u;
-        meetEdge = parentEdgeF[u] !== -1 ? parentEdgeF[u] : nextEdgeB[u];
+      if (settledF[u]) {
+        const cand = gF[u] + gB[u];
+        const edgeHint = parentEdgeF[u] !== -1 ? parentEdgeF[u] : nextEdgeB[u];
+        if (cand < bestMu) {
+          bestMu = cand;
+          meetNode = u;
+          meetEdge = edgeHint;
+          recordMeeting(u, edgeHint, cand, true);
+        } else {
+          recordMeeting(u, edgeHint, cand, false);
+        }
       }
 
       getReverseEdgesForProfile(graph, u, profile, (prev, eid, len, spd) => {
@@ -236,14 +299,68 @@ export function runGraphBidirectionalAStar(
             exploredEdges[eid] = 1;
             exploredEdgeCount++;
           }
-          if (gF[prev] < Infinity && gF[prev] + cand < bestMu) {
-            bestMu = gF[prev] + cand;
-            meetNode = prev;
-            meetEdge = eid;
+          if (gF[prev] < Infinity) {
+            const total = gF[prev] + cand;
+            if (total < bestMu) {
+              bestMu = total;
+              meetNode = prev;
+              meetEdge = eid;
+              recordMeeting(prev, eid, total, true);
+            } else {
+              recordMeeting(prev, eid, total, false);
+            }
           }
         }
       });
     }
+  }
+
+  const optimalEstablishedAtEvent = collector.count;
+  if (candidateRoutes.length > 0) {
+    candidateRoutes[candidateRoutes.length - 1].isOptimalProof = true;
+  }
+
+  let extendedExplorationStartEvent: number | undefined;
+  if (
+    explorationMode === 'deep' &&
+    meetNode !== -1 &&
+    (options?.extendedExplorationPercent ?? 0) > 0
+  ) {
+    extendedExplorationStartEvent = collector.count;
+    const seedsF: number[] = [];
+    while (!pqF.isEmpty() && seedsF.length < 64) {
+      const n = pqF.pop()!;
+      if (!settledF[n]) seedsF.push(n);
+    }
+    const seedsB: number[] = [];
+    while (!pqB.isEmpty() && seedsB.length < 64) {
+      const n = pqB.pop()!;
+      if (!settledB[n]) seedsB.push(n);
+    }
+    const extF = runExtendedPostOptimalitySweep({
+      graph,
+      profile,
+      collector,
+      exploredEdges,
+      visitedNodes: settledF,
+      seedFrontier: seedsF,
+      extendedPercent: (options?.extendedExplorationPercent ?? 0) * 0.5,
+      direction: 0,
+    });
+    const extB = runExtendedPostOptimalitySweep({
+      graph,
+      profile,
+      collector,
+      exploredEdges,
+      visitedNodes: settledB,
+      seedFrontier: seedsB,
+      extendedPercent: (options?.extendedExplorationPercent ?? 0) * 0.5,
+      direction: 1,
+    });
+    visitedNodeCount += extF.addedVisitedNodes + extB.addedVisitedNodes;
+    exploredEdgeCount += extF.addedExploredEdges + extB.addedExploredEdges;
+    forwardExploredCount += extF.addedExploredEdges;
+    reverseExploredCount += extB.addedExploredEdges;
   }
 
   const finishedEvents = collector.finish();
@@ -255,14 +372,19 @@ export function runGraphBidirectionalAStar(
       found: false,
       visitedNodeCount,
       exploredEdgeCount,
+      forwardExploredCount,
+      reverseExploredCount,
       distanceMeters: 0,
       travelTimeSeconds: 0,
       runtimeMs: nowMs() - startTime,
       mode,
       profile,
       explorationDirection: 'bidirectional',
+      explorationMode,
       meetingNode: -1,
       meetingEdge: -1,
+      candidateRoutes,
+      meetingEvents,
     };
   }
 
@@ -307,13 +429,20 @@ export function runGraphBidirectionalAStar(
     found: true,
     visitedNodeCount,
     exploredEdgeCount,
+    forwardExploredCount,
+    reverseExploredCount,
     distanceMeters,
     travelTimeSeconds,
     runtimeMs: nowMs() - startTime,
     mode,
     profile,
     explorationDirection: 'bidirectional',
+    explorationMode,
     meetingNode: meetNode,
     meetingEdge: meetEdge,
+    optimalEstablishedAtEvent,
+    extendedExplorationStartEvent,
+    candidateRoutes,
+    meetingEvents,
   };
 }

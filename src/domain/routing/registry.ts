@@ -356,3 +356,12 @@ export function isAlgorithmOptimalFor(
   }
   return false;
 }
+
+/**
+ * Returns true only when the algorithm strictly guarantees shortest-distance or
+ * fastest-travel-time optimality on a weighted road graph.
+ */
+export function guaranteesRoadCostOptimality(id: UnifiedAlgorithmId): boolean {
+  const cap = ALGORITHM_REGISTRY[id];
+  return Boolean(cap && cap.supportsWeights && cap.optimalityGuarantee === 'optimal');
+}

@@ -3,12 +3,17 @@ import {
   RoadGraph,
   areNodesReachableUndirected,
   getEdgeSpeedForProfile,
-  getProfileMaxSpeedMs,
   isEdgeAllowedForProfile,
 } from '@/lib/data/buildGraph';
 import { haversineDistanceMeters } from '@/lib/data/geo';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
-import { EventCollector, GraphCostMode, GraphRun } from './types';
+import {
+  CandidateRouteSnapshot,
+  EventCollector,
+  GraphCostMode,
+  GraphRun,
+  GraphSearchOptions,
+} from './types';
 import { compareHeapPriority } from '../gridShared';
 import {
   createEmptyGraphRun,
@@ -17,7 +22,10 @@ import {
   getNeighborEdgesForProfile,
   isValidGraphQuery,
   nowMs,
+  reconstructGraphPath,
   resolveEdgeCost,
+  resolveGraphMaxSpeedMs,
+  runExtendedPostOptimalitySweep,
 } from './graphShared';
 
 function runTurnAwareAStar(
@@ -183,9 +191,11 @@ export function runGraphAStar(
   endNode: number,
   mode: GraphCostMode = 'shortest',
   profile: TravelProfile = 'driving',
-  recordingLevel: RecordingLevel = 'full'
+  recordingLevel: RecordingLevel = 'full',
+  options?: GraphSearchOptions
 ): GraphRun {
   const startTime = nowMs();
+  const explorationMode = options?.explorationMode ?? 'efficient';
 
   if (!isValidGraphQuery(graph, startNode, endNode)) {
     return createEmptyGraphRun(mode, nowMs() - startTime, profile);
@@ -206,15 +216,7 @@ export function runGraphAStar(
   const endLat = graph.nodeLats[endNode];
   const endLng = graph.nodeLngs[endNode];
 
-  let maxSpeed = getProfileMaxSpeedMs(graph, profile);
-  if (mode === 'fastest' && profile === 'driving') {
-    for (let i = 0; i < graph.speeds.length; i++) {
-      const s = graph.speeds[i];
-      if (Number.isFinite(s) && s > maxSpeed) {
-        maxSpeed = s;
-      }
-    }
-  }
+  const maxSpeed = resolveGraphMaxSpeedMs(graph, profile);
 
   const computeHeuristic = (nodeId: number): number => {
     const lat = graph.nodeLats[nodeId];
@@ -228,16 +230,19 @@ export function runGraphAStar(
     graph.prohibitedTurns &&
     graph.prohibitedTurns.size > 0
   ) {
-    return runTurnAwareAStar(
-      graph,
-      startNode,
-      endNode,
-      mode,
-      profile,
-      computeHeuristic,
-      startTime,
-      recordingLevel
-    );
+    return {
+      ...runTurnAwareAStar(
+        graph,
+        startNode,
+        endNode,
+        mode,
+        profile,
+        computeHeuristic,
+        startTime,
+        recordingLevel
+      ),
+      explorationMode,
+    };
   }
 
   const collector = new EventCollector(
@@ -259,6 +264,7 @@ export function runGraphAStar(
   let visitedNodeCount = 0;
   let exploredEdgeCount = 0;
   let found = false;
+  const candidateRoutes: CandidateRouteSnapshot[] = [];
 
   while (!pq.isEmpty()) {
     const u = pq.pop();
@@ -297,11 +303,55 @@ export function runGraphAStar(
           exploredEdges[edgeId] = 1;
           exploredEdgeCount++;
         }
+
+        if (v === endNode && explorationMode !== 'efficient' && candidateRoutes.length < 24) {
+          const candPath = reconstructGraphPath(graph, startNode, endNode, parentNode, parentEdge, profile);
+          candidateRoutes.push({
+            eventIndex: collector.count,
+            cost: tentativeG,
+            distanceMeters: candPath.distanceMeters,
+            travelTimeSeconds: candPath.travelTimeSeconds,
+            pathNodes: Array.from(candPath.pathNodes),
+            pathEdges: Array.from(candPath.pathEdges),
+            isOptimalProof: false,
+          });
+        }
       }
     });
   }
 
-  return finalizeGraphRun(
+  const optimalEstablishedAtEvent = collector.count;
+  if (candidateRoutes.length > 0) {
+    candidateRoutes[candidateRoutes.length - 1].isOptimalProof = true;
+  }
+
+  let extendedExplorationStartEvent: number | undefined;
+  if (
+    explorationMode === 'deep' &&
+    found &&
+    (options?.extendedExplorationPercent ?? 0) > 0
+  ) {
+    extendedExplorationStartEvent = collector.count;
+    const seeds: number[] = [endNode];
+    while (!pq.isEmpty() && seeds.length < 64) {
+      const n = pq.pop()!;
+      if (!visited[n]) seeds.push(n);
+    }
+    const ext = runExtendedPostOptimalitySweep({
+      graph,
+      profile,
+      collector,
+      exploredEdges,
+      visitedNodes: visited,
+      seedFrontier: seeds,
+      extendedPercent: options?.extendedExplorationPercent ?? 0,
+      direction: 0,
+    });
+    visitedNodeCount += ext.addedVisitedNodes;
+    exploredEdgeCount += ext.addedExploredEdges;
+  }
+
+  const result = finalizeGraphRun(
     collector,
     graph,
     startNode,
@@ -315,4 +365,14 @@ export function runGraphAStar(
     startTime,
     profile
   );
+
+  return {
+    ...result,
+    explorationMode,
+    forwardExploredCount: exploredEdgeCount,
+    reverseExploredCount: 0,
+    optimalEstablishedAtEvent,
+    extendedExplorationStartEvent,
+    candidateRoutes,
+  };
 }

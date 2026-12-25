@@ -30,6 +30,7 @@ import {
   GraphAlgorithmId,
   GraphCostMode,
   GraphRun,
+  GraphSearchOptions,
   runGraphAlgorithm,
 } from '@/lib/algorithms/graphVersions';
 import { RoadGraph, buildRoadGraph } from '@/lib/data/buildGraph';
@@ -279,7 +280,8 @@ export class ComputeWorkerClient {
     profile: TravelProfile,
     recordingLevel: RecordingLevel = 'full',
     onRequestCreated?: (requestId: string) => void,
-    explorationDirection: ExplorationDirection = 'forward'
+    explorationDirection: ExplorationDirection = 'forward',
+    options?: GraphSearchOptions
   ): Promise<GraphRun> {
     if (!this.isWorkerSupported()) {
       return runGraphAlgorithm(
@@ -290,7 +292,8 @@ export class ComputeWorkerClient {
         costMode,
         profile,
         recordingLevel,
-        explorationDirection
+        explorationDirection,
+        options
       );
     }
 
@@ -311,6 +314,7 @@ export class ComputeWorkerClient {
         profile,
         recordingLevel,
         explorationDirection,
+        options,
       },
     }));
     onRequestCreated?.(requestId);

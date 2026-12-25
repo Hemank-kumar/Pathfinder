@@ -1,23 +1,33 @@
 import { create } from 'zustand';
 import {
   ExplorationDirection,
+  ExplorationMode,
   JobLifecycleState,
   LatLng,
   MapBounds,
+  PlaybackDurationPreset,
   RawTurnRestriction,
   RecordingLevel,
   RoadWay,
+  RoutingObjective,
+  SnapMetadata,
   TravelProfile,
 } from '@/domain/types';
+import { getEdgeHighwayType } from '@/lib/data/buildGraph';
 import { isDirectionSupported } from '@/domain/routing/directionSupport';
 import { AlgorithmId, AlgorithmOptions, Point, Step } from '@/lib/algorithms/types';
 import { GridMatrixData } from '@/lib/data/rasterize';
-import { createBBoxFromCenter } from '@/lib/data/geo';
+import { computeBBoxDimensionsMeters, createBBoxFromCenter } from '@/lib/data/geo';
 import {
+  MAX_BOX_AREA_KM2,
+  computeEnlargedBounds,
+  computeGenerousCorridorBounds,
+  doesRouteTouchGraphBoundary,
   evaluatePostBoxLoad,
   isCoordInsideBounds,
   validateBoxBounds,
 } from '@/domain/routing/boxOrchestration';
+import { computeAutoPlaybackPlan } from '@/lib/viz/playbackTiming';
 import { RoadGraph } from '@/lib/data/buildGraph';
 import {
   EdgeInspection,
@@ -148,6 +158,8 @@ interface SimState {
   endPoint: Point | null;
   startNodeId: number | null;
   endNodeId: number | null;
+  startSnapInfo: SnapMetadata | null;
+  endSnapInfo: SnapMetadata | null;
   setStartCoord: (coord: LatLng | null, pt?: Point | null, nodeId?: number | null) => void;
   setEndCoord: (coord: LatLng | null, pt?: Point | null, nodeId?: number | null) => void;
   snapAndSetStartCoord: (coord: LatLng) => SnapResult | null;
@@ -159,9 +171,15 @@ interface SimState {
   setAlgorithm: (algo: AlgorithmId) => void;
   setAlgorithmOptions: (opts: Partial<AlgorithmOptions>) => void;
   costMode: GraphCostMode;
+  routingObjective: RoutingObjective;
   setCostMode: (mode: GraphCostMode) => void;
+  setRoutingObjective: (obj: RoutingObjective) => void;
   travelProfile: TravelProfile;
   setTravelProfile: (profile: TravelProfile) => void;
+  explorationMode: ExplorationMode;
+  setExplorationMode: (mode: ExplorationMode) => void;
+  extendedExplorationPercent: number;
+  setExtendedExplorationPercent: (pct: number) => void;
   fullSweepMode: boolean;
   setFullSweepMode: (enabled: boolean) => void;
   fullSweepVariant: 'full_bfs' | 'full_dfs';
@@ -170,6 +188,37 @@ interface SimState {
   explorationDirection: ExplorationDirection;
   setExplorationDirection: (dir: ExplorationDirection) => void;
   restoreDirectionPreference: () => void;
+
+  // Alternatives & visualization configuration
+  alternativeCount: number;
+  setAlternativeCount: (count: number) => void;
+  diversityFilter: boolean;
+  setDiversityFilter: (enabled: boolean) => void;
+  selectedAlternativeIndex: number;
+  setSelectedAlternativeIndex: (index: number) => void;
+  isolateSelectedAlternative: boolean;
+  setIsolateSelectedAlternative: (isolate: boolean) => void;
+  exploredOpacity: number;
+  setExploredOpacity: (opacity: number) => void;
+  showExploredRoads: boolean;
+  setShowExploredRoads: (show: boolean) => void;
+  showAlternativeRoutes: boolean;
+  setShowAlternativeRoutes: (show: boolean) => void;
+
+  // Elapsed-time playback controls & telemetry
+  durationPreset: PlaybackDurationPreset;
+  setDurationPreset: (preset: PlaybackDurationPreset) => void;
+  customDurationSec: number;
+  setCustomDurationSec: (sec: number) => void;
+  speedMultiplier: number | 'instant';
+  setSpeedMultiplier: (mult: number | 'instant') => void;
+  networkFetchMs: number;
+  graphBuildMs: number;
+  liveFps: number;
+  setLiveFps: (fps: number) => void;
+  retryCountdownSec: number;
+  lastRoadWarnings: string[];
+  activeRegionLabel: string | null;
 
   // Compare mode
   compareMode: boolean;
@@ -253,11 +302,38 @@ let activeFetchController: AbortController | null = null;
 let latestSearchSeq = 0;
 let activeWorkerRequestId: string | null = null;
 
+let retryCountdownTimer: ReturnType<typeof setInterval> | null = null;
+
+function startRetryCountdown(
+  seconds: number,
+  set: (partial: Partial<SimState> | ((s: SimState) => Partial<SimState>)) => void
+) {
+  if (retryCountdownTimer) {
+    clearInterval(retryCountdownTimer);
+    retryCountdownTimer = null;
+  }
+  const initial = Math.max(0, Math.round(seconds));
+  set({ retryCountdownSec: initial });
+  if (initial <= 0) return;
+  retryCountdownTimer = setInterval(() => {
+    set((s) => {
+      const next = Math.max(0, s.retryCountdownSec - 1);
+      if (next <= 0 && retryCountdownTimer) {
+        clearInterval(retryCountdownTimer);
+        retryCountdownTimer = null;
+      }
+      return { retryCountdownSec: next };
+    });
+  }, 1000);
+}
+
 function applyGraphSearchResults(
   run: GraphRun,
   compRun: GraphRun | null,
   isAutoSpeed: boolean,
-  currentEventsPerFrame: number
+  currentEventsPerFrame: number,
+  speedMultiplier: number | 'instant' = 1,
+  durationPreset: PlaybackDurationPreset = 'quick_10s'
 ): Partial<SimState> {
   let finalPath: FinalPath | null = null;
   let noPathFoundReason: string | null = null;
@@ -272,7 +348,7 @@ function applyGraphSearchResults(
     };
   } else if (!run.found) {
     noPathFoundReason =
-      'No route found between selected points (points may be separated by one-way/turn/profile restrictions or disconnected components).';
+      'No valid route exists within this road network extract for the selected profile and turn/one-way restrictions.';
   }
 
   let eventsPerFrame = currentEventsPerFrame;
@@ -280,10 +356,13 @@ function applyGraphSearchResults(
     const maxEvents = compRun
       ? Math.max(run.edgeIds.length, compRun.edgeIds.length)
       : run.edgeIds.length;
-    eventsPerFrame = Math.max(1, Math.min(60, Math.ceil(maxEvents / 450)));
+    const hasPath =
+      (run.found && run.pathEdges.length > 0) ||
+      Boolean(compRun && compRun.found && compRun.pathEdges.length > 0);
+    eventsPerFrame = computeAutoPlaybackPlan(maxEvents, hasPath).eventsPerFrame;
   }
 
-  if (run.recordingLevel === 'none') {
+  if (run.recordingLevel === 'none' || speedMultiplier === 'instant') {
     return {
       graphRun: run,
       compareRun: compRun,
@@ -295,17 +374,19 @@ function applyGraphSearchResults(
       comparePlaybackIndex: compRun ? compRun.edgeIds.length : 0,
       pathRevealProgress: 1.0,
       comparePathRevealProgress: 1.0,
-      elapsedTimeMs: run.runtimeMs,
-      compareElapsedTimeMs: compRun ? compRun.runtimeMs : 0,
+      elapsedTimeMs: 0,
+      compareElapsedTimeMs: 0,
       primaryCompleted: true,
       compareCompleted: true,
       isPlaying: false,
       status: 'completed',
       jobLifecycle: 'completed',
+      selectedAlternativeIndex: 0,
       eventsPerFrame,
     };
   }
 
+  void durationPreset;
   return {
     graphRun: run,
     compareRun: compRun,
@@ -324,6 +405,7 @@ function applyGraphSearchResults(
     isPlaying: true,
     status: 'running',
     jobLifecycle: 'completed',
+    selectedAlternativeIndex: 0,
     eventsPerFrame,
   };
 }
@@ -437,6 +519,7 @@ export const useSimStore = create<SimState>((set, get) => ({
     });
 
     try {
+      const buildStart = performance.now();
       const { graph, gridData } = await computeWorkerClient.buildNetwork(
         cacheKey,
         dataset.roads,
@@ -448,6 +531,7 @@ export const useSimStore = create<SimState>((set, get) => ({
           },
         }
       );
+      const buildMs = performance.now() - buildStart;
       activeWorkerRequestId = null;
       if (seq !== latestFetchSeq) return false;
 
@@ -468,17 +552,26 @@ export const useSimStore = create<SimState>((set, get) => ({
         gridData,
         roadGraph: graph,
         activeGraphId: cacheKey,
+        activeRegionLabel: dataset.name,
+        networkFetchMs: 0,
+        graphBuildMs: buildMs,
+        lastRoadWarnings: [],
+        retryCountdownSec: 0,
         spatialIndex,
         inspectedNode: null,
         inspectedEdge: null,
         status: 'ready',
         jobLifecycle: 'ready',
+        loadStage: 'ready',
+        loadStageDetail: `Ready (${graph.nodeCount.toLocaleString()} nodes, ${graph.edgeCount.toLocaleString()} edges)`,
         startCoord: null,
         endCoord: null,
         startPoint: null,
         endPoint: null,
         startNodeId: null,
         endNodeId: null,
+        startSnapInfo: null,
+        endSnapInfo: null,
         simulationResult: null,
         finalPath: null,
         finalPathProgress: 0,
@@ -601,6 +694,7 @@ export const useSimStore = create<SimState>((set, get) => ({
       profile: activeProfile,
     });
 
+    const previousBounds = get().bounds;
     set({
       status: 'loading_roads',
       jobLifecycle: 'loading',
@@ -678,19 +772,26 @@ export const useSimStore = create<SimState>((set, get) => ({
     };
 
     try {
-      // Check persistent IndexedDB / memory cache first for instant/offline hit
-      const cached = await datasetCache.getNetwork(cacheKey);
+      // Check persistent IndexedDB / memory cache first (exact key, then covering extract)
+      const cached =
+        (await datasetCache.getNetwork(cacheKey)) ??
+        (await datasetCache.findCoveringNetwork(bounds, 'overpass', activeProfile));
       if (cached && seq === latestFetchSeq) {
         const spatialIndex = new SpatialIndex(cached.graph);
-        await computeWorkerClient.setGraph(cacheKey, cached.graph);
+        await computeWorkerClient.setGraph(cached.graph ? cached.meta.key : cacheKey, cached.graph);
         if (seq !== latestFetchSeq) return false;
         const snappedEnds = resolveEndpointSnapping(cached.graph, spatialIndex);
-        persistLastBox(cacheKey, bounds);
+        persistLastBox(cached.meta.key, bounds);
 
         set({
           gridData: cached.gridData,
           roadGraph: cached.graph,
-          activeGraphId: cacheKey,
+          activeGraphId: cached.meta.key,
+          activeRegionLabel: cached.meta.label,
+          networkFetchMs: 0,
+          graphBuildMs: 0,
+          lastRoadWarnings: [],
+          retryCountdownSec: 0,
           spatialIndex,
           inspectedNode: null,
           inspectedEdge: null,
@@ -724,14 +825,25 @@ export const useSimStore = create<SimState>((set, get) => ({
         return true;
       }
 
+      const fetchStart = performance.now();
       const url = `/api/roads?south=${bounds.south}&west=${bounds.west}&north=${bounds.north}&east=${bounds.east}`;
       const res = await fetch(url, { signal: controller.signal });
       const data = await res.json();
+      const networkFetchMs = performance.now() - fetchStart;
 
       if (seq !== latestFetchSeq) return false;
 
       if (!res.ok || !data.success) {
-        throw new Error(data.error || `Road API failed (HTTP ${res.status}).`);
+        const retrySec =
+          typeof data.retryAfter === 'number' && data.retryAfter > 0
+            ? data.retryAfter
+            : res.status === 429
+            ? 25
+            : 0;
+        if (retrySec > 0) {
+          startRetryCountdown(retrySec, set);
+        }
+        throw new Error(data.message || data.error || `Road API failed (HTTP ${res.status}).`);
       }
 
       set({
@@ -749,6 +861,7 @@ export const useSimStore = create<SimState>((set, get) => ({
         );
       }
 
+      const buildStart = performance.now();
       const { graph, gridData: grid } = await computeWorkerClient.buildNetwork(
         cacheKey,
         roads,
@@ -762,6 +875,7 @@ export const useSimStore = create<SimState>((set, get) => ({
           },
         }
       );
+      const graphBuildMs = performance.now() - buildStart;
       activeWorkerRequestId = null;
 
       if (seq !== latestFetchSeq) return false;
@@ -793,11 +907,17 @@ export const useSimStore = create<SimState>((set, get) => ({
       if (seq !== latestFetchSeq) return false;
 
       const snappedEnds = resolveEndpointSnapping(graph, spatialIndex);
+      const roadWarnings: string[] = Array.isArray(data.limitations) ? data.limitations : [];
 
       set({
         gridData: grid,
         roadGraph: graph,
         activeGraphId: cacheKey,
+        activeRegionLabel: label,
+        networkFetchMs,
+        graphBuildMs,
+        lastRoadWarnings: roadWarnings,
+        retryCountdownSec: 0,
         spatialIndex,
         inspectedNode: null,
         inspectedEdge: null,
@@ -836,6 +956,9 @@ export const useSimStore = create<SimState>((set, get) => ({
         err instanceof WorkerCancelledError ||
         seq !== latestFetchSeq
       ) {
+        if (get().roadGraph && previousBounds) {
+          set({ bounds: previousBounds });
+        }
         return false;
       }
       const message = (err as Error)?.message || 'Failed to load roads';
@@ -845,6 +968,8 @@ export const useSimStore = create<SimState>((set, get) => ({
         jobLifecycle: 'failed',
         loadStage: 'error',
         loadStageDetail: message,
+        // Preserve previous working bounds if an existing graph remains active
+        bounds: roadGraph && previousBounds ? previousBounds : bounds,
         lastFailedBounds: bounds,
         lastFailedPreserveEndpoints: preserveEndpoints,
         errorMessage: message,
@@ -916,7 +1041,7 @@ export const useSimStore = create<SimState>((set, get) => ({
 
   exploreCurrentBox: async () => {
     const { bounds, center, startCoord, endCoord, fullSweepMode, fetchRoadsForBounds } = get();
-    const targetBounds = bounds ?? createBBoxFromCenter({ lat: center[0], lng: center[1] }, 1000);
+    const targetBounds = bounds ?? createBBoxFromCenter({ lat: center[0], lng: center[1] }, 950);
     const needLoad = !get().roadGraph || !get().bounds;
     const ok = needLoad
       ? await fetchRoadsForBounds(targetBounds, { preserveEndpoints: Boolean(startCoord || endCoord) })
@@ -993,24 +1118,9 @@ export const useSimStore = create<SimState>((set, get) => ({
     if (!startCoord || !endCoord) {
       return false;
     }
-    const rawSouth = Math.min(startCoord.lat, endCoord.lat);
-    const rawNorth = Math.max(startCoord.lat, endCoord.lat);
-    const rawWest = Math.min(startCoord.lng, endCoord.lng);
-    const rawEast = Math.max(startCoord.lng, endCoord.lng);
-
-    const padLat = Math.max(0.004, (rawNorth - rawSouth) * 0.25);
-    const padLng = Math.max(0.005, (rawEast - rawWest) * 0.25);
-    const spanLat = Math.min(0.28, rawNorth - rawSouth + padLat * 2);
-    const spanLng = Math.min(0.38, rawEast - rawWest + padLng * 2);
-    const midLat = (rawSouth + rawNorth) / 2;
-    const midLng = (rawWest + rawEast) / 2;
-
-    const corridor: MapBounds = {
-      south: Math.max(-85, midLat - spanLat / 2),
-      north: Math.min(85, midLat + spanLat / 2),
-      west: Math.max(-180, midLng - spanLng / 2),
-      east: Math.min(180, midLng + spanLng / 2),
-    };
+    const corridor = computeGenerousCorridorBounds(startCoord, endCoord);
+    const midLat = (corridor.south + corridor.north) / 2;
+    const midLng = (corridor.west + corridor.east) / 2;
     set({
       flyToTarget: { lat: midLat, lng: midLng, zoom: get().zoom || 14 },
       toastMessage: `Loading street network covering Start & Destination (around ${(center[0]).toFixed(2)})...`,
@@ -1027,10 +1137,38 @@ export const useSimStore = create<SimState>((set, get) => ({
   endPoint: null,
   startNodeId: null,
   endNodeId: null,
+  startSnapInfo: null,
+  endSnapInfo: null,
   setStartCoord: (coord, pt = null, nodeId = null) =>
-    set({ startCoord: coord, startPoint: pt, startNodeId: nodeId }),
+    set({
+      startCoord: coord,
+      startPoint: pt,
+      startNodeId: nodeId,
+      startSnapInfo: coord
+        ? {
+            selectedCoord: coord,
+            snappedCoord: coord,
+            distanceMeters: 0,
+            isFar: false,
+            nodeId,
+          }
+        : null,
+    }),
   setEndCoord: (coord, pt = null, nodeId = null) =>
-    set({ endCoord: coord, endPoint: pt, endNodeId: nodeId }),
+    set({
+      endCoord: coord,
+      endPoint: pt,
+      endNodeId: nodeId,
+      endSnapInfo: coord
+        ? {
+            selectedCoord: coord,
+            snappedCoord: coord,
+            distanceMeters: 0,
+            isFar: false,
+            nodeId,
+          }
+        : null,
+    }),
 
   snapAndSetStartCoord: (coord: LatLng) => {
     const { spatialIndex, roadGraph, travelProfile, bounds } = get();
@@ -1042,7 +1180,12 @@ export const useSimStore = create<SimState>((set, get) => ({
         coord.lng > bounds.east);
 
     if (!spatialIndex || !roadGraph || roadGraph.nodeCount === 0 || outsideBounds) {
-      set({ startCoord: coord, startNodeId: null, errorMessage: null });
+      set({
+        startCoord: coord,
+        startNodeId: null,
+        startSnapInfo: null,
+        errorMessage: null,
+      });
       return null;
     }
 
@@ -1050,9 +1193,28 @@ export const useSimStore = create<SimState>((set, get) => ({
     const snap = spatialIndex.snap(coord.lat, coord.lng, travelProfile);
     const chosenNode = edgeSnap ? edgeSnap.nodeId : snap ? snap.nodeId : null;
     if (chosenNode !== null) {
+      const snappedCoord = {
+        lat: roadGraph.nodeLats[chosenNode],
+        lng: roadGraph.nodeLngs[chosenNode],
+      };
+      const distMeters = edgeSnap ? edgeSnap.distanceMeters : snap ? snap.distanceMeters : 0;
+      const eid = edgeSnap ? edgeSnap.edgeId : snap?.nearestEdgeId;
+      const streetName = eid !== undefined && eid >= 0 ? roadGraph.edgeNames[eid] : undefined;
+      const hwType = eid !== undefined && eid >= 0 ? getEdgeHighwayType(roadGraph, eid) : undefined;
       set({
-        startCoord: { lat: roadGraph.nodeLats[chosenNode], lng: roadGraph.nodeLngs[chosenNode] },
+        startCoord: snappedCoord,
         startNodeId: chosenNode,
+        startSnapInfo: {
+          selectedCoord: coord,
+          snappedCoord,
+          distanceMeters: distMeters,
+          isFar: distMeters > 150,
+          streetName,
+          highwayType: hwType,
+          nodeId: chosenNode,
+          edgeId: eid,
+          componentId: roadGraph.componentIds?.[chosenNode],
+        },
         inspectedNode: inspectNode(roadGraph, chosenNode),
         inspectedEdge: edgeSnap ? inspectEdge(roadGraph, edgeSnap.edgeId) : null,
         errorMessage: null,
@@ -1060,13 +1222,13 @@ export const useSimStore = create<SimState>((set, get) => ({
       });
       return snap ?? {
         nodeId: chosenNode,
-        lat: roadGraph.nodeLats[chosenNode],
-        lng: roadGraph.nodeLngs[chosenNode],
-        distanceMeters: edgeSnap!.distanceMeters,
-        isFar: false,
+        lat: snappedCoord.lat,
+        lng: snappedCoord.lng,
+        distanceMeters: distMeters,
+        isFar: distMeters > 150,
       };
     }
-    set({ startCoord: coord, startNodeId: null, errorMessage: null });
+    set({ startCoord: coord, startNodeId: null, startSnapInfo: null, errorMessage: null });
     return null;
   },
 
@@ -1080,7 +1242,12 @@ export const useSimStore = create<SimState>((set, get) => ({
         coord.lng > bounds.east);
 
     if (!spatialIndex || !roadGraph || roadGraph.nodeCount === 0 || outsideBounds) {
-      set({ endCoord: coord, endNodeId: null, errorMessage: null });
+      set({
+        endCoord: coord,
+        endNodeId: null,
+        endSnapInfo: null,
+        errorMessage: null,
+      });
       return null;
     }
 
@@ -1088,9 +1255,28 @@ export const useSimStore = create<SimState>((set, get) => ({
     const snap = spatialIndex.snap(coord.lat, coord.lng, travelProfile);
     const chosenNode = edgeSnap ? edgeSnap.nodeId : snap ? snap.nodeId : null;
     if (chosenNode !== null) {
+      const snappedCoord = {
+        lat: roadGraph.nodeLats[chosenNode],
+        lng: roadGraph.nodeLngs[chosenNode],
+      };
+      const distMeters = edgeSnap ? edgeSnap.distanceMeters : snap ? snap.distanceMeters : 0;
+      const eid = edgeSnap ? edgeSnap.edgeId : snap?.nearestEdgeId;
+      const streetName = eid !== undefined && eid >= 0 ? roadGraph.edgeNames[eid] : undefined;
+      const hwType = eid !== undefined && eid >= 0 ? getEdgeHighwayType(roadGraph, eid) : undefined;
       set({
-        endCoord: { lat: roadGraph.nodeLats[chosenNode], lng: roadGraph.nodeLngs[chosenNode] },
+        endCoord: snappedCoord,
         endNodeId: chosenNode,
+        endSnapInfo: {
+          selectedCoord: coord,
+          snappedCoord,
+          distanceMeters: distMeters,
+          isFar: distMeters > 150,
+          streetName,
+          highwayType: hwType,
+          nodeId: chosenNode,
+          edgeId: eid,
+          componentId: roadGraph.componentIds?.[chosenNode],
+        },
         inspectedNode: inspectNode(roadGraph, chosenNode),
         inspectedEdge: edgeSnap ? inspectEdge(roadGraph, edgeSnap.edgeId) : null,
         errorMessage: null,
@@ -1098,28 +1284,46 @@ export const useSimStore = create<SimState>((set, get) => ({
       });
       return snap ?? {
         nodeId: chosenNode,
-        lat: roadGraph.nodeLats[chosenNode],
-        lng: roadGraph.nodeLngs[chosenNode],
-        distanceMeters: edgeSnap!.distanceMeters,
-        isFar: false,
+        lat: snappedCoord.lat,
+        lng: snappedCoord.lng,
+        distanceMeters: distMeters,
+        isFar: distMeters > 150,
       };
     }
-    set({ endCoord: coord, endNodeId: null, errorMessage: null });
+    set({ endCoord: coord, endNodeId: null, endSnapInfo: null, errorMessage: null });
     return null;
   },
 
-  algorithm: 'astar',
+  algorithm: 'bidirectional_astar',
   algorithmOptions: {
     allowDiagonal: true,
     heuristic: 'octile',
   },
-  setAlgorithm: (algorithm) => set({ algorithm }),
+  setAlgorithm: (algorithm) => {
+    const isHopAlgo = algorithm === 'bfs' || algorithm === 'bidirectional_bfs';
+    set((state) => ({
+      algorithm,
+      routingObjective: isHopAlgo ? 'fewest_hops' : state.costMode,
+    }));
+  },
   setAlgorithmOptions: (opts) =>
     set((state) => ({
       algorithmOptions: { ...state.algorithmOptions, ...opts },
     })),
   costMode: 'shortest',
-  setCostMode: (costMode) => set({ costMode }),
+  routingObjective: 'shortest',
+  setCostMode: (costMode) => set({ costMode, routingObjective: costMode }),
+  setRoutingObjective: (routingObjective) => {
+    if (routingObjective === 'fewest_hops') {
+      set((state) => ({
+        routingObjective,
+        algorithm:
+          state.algorithm === 'bidirectional_bfs' ? 'bidirectional_bfs' : 'bfs',
+      }));
+    } else {
+      set({ costMode: routingObjective, routingObjective });
+    }
+  },
   travelProfile: 'driving',
   setTravelProfile: (travelProfile) => {
     set({ travelProfile });
@@ -1129,10 +1333,69 @@ export const useSimStore = create<SimState>((set, get) => ({
       if (endCoord) snapAndSetEndCoord(endCoord);
     }
   },
+  explorationMode: 'deep',
+  setExplorationMode: (explorationMode) => {
+    const isFull = explorationMode === 'full_network';
+    const { roadGraph, recordingLevel } = get();
+    if (
+      isFull &&
+      roadGraph &&
+      (roadGraph.edgeCount > 25_000 || roadGraph.nodeCount > 15_000) &&
+      recordingLevel === 'full'
+    ) {
+      set({
+        explorationMode,
+        fullSweepMode: true,
+        recordingLevel: 'compact',
+        sweepAutoCompactNote:
+          'Large graph (>25k edges): auto-switched recording to Compact for smooth full-network playback.',
+      });
+    } else {
+      set({
+        explorationMode,
+        fullSweepMode: isFull,
+        sweepAutoCompactNote: isFull ? get().sweepAutoCompactNote : null,
+      });
+    }
+  },
+  extendedExplorationPercent: 15,
+  setExtendedExplorationPercent: (extendedExplorationPercent) =>
+    set({ extendedExplorationPercent: Math.max(0, Math.min(100, extendedExplorationPercent)) }),
   fullSweepMode: false,
   fullSweepVariant: 'full_bfs',
   sweepAutoCompactNote: null,
   explorationDirection: 'forward',
+
+  alternativeCount: 1,
+  setAlternativeCount: (alternativeCount) =>
+    set({ alternativeCount: Math.max(1, Math.min(10, alternativeCount)), selectedAlternativeIndex: 0 }),
+  diversityFilter: false,
+  setDiversityFilter: (diversityFilter) => set({ diversityFilter }),
+  selectedAlternativeIndex: 0,
+  setSelectedAlternativeIndex: (selectedAlternativeIndex) => set({ selectedAlternativeIndex }),
+  isolateSelectedAlternative: false,
+  setIsolateSelectedAlternative: (isolateSelectedAlternative) => set({ isolateSelectedAlternative }),
+  exploredOpacity: 0.9,
+  setExploredOpacity: (exploredOpacity) => set({ exploredOpacity: Math.max(0.1, Math.min(1, exploredOpacity)) }),
+  showExploredRoads: true,
+  setShowExploredRoads: (showExploredRoads) => set({ showExploredRoads }),
+  showAlternativeRoutes: true,
+  setShowAlternativeRoutes: (showAlternativeRoutes) => set({ showAlternativeRoutes }),
+
+  durationPreset: 'quick_10s',
+  setDurationPreset: (durationPreset) => set({ durationPreset }),
+  customDurationSec: 30,
+  setCustomDurationSec: (customDurationSec) =>
+    set({ customDurationSec: Math.max(2, Math.min(600, customDurationSec)) }),
+  speedMultiplier: 1,
+  setSpeedMultiplier: (speedMultiplier) => set({ speedMultiplier }),
+  networkFetchMs: 0,
+  graphBuildMs: 0,
+  liveFps: 0,
+  setLiveFps: (liveFps) => set({ liveFps }),
+  retryCountdownSec: 0,
+  lastRoadWarnings: [],
+  activeRegionLabel: null,
   setExplorationDirection: (explorationDirection) => {
     set({ explorationDirection });
     if (typeof localStorage !== 'undefined') {
@@ -1224,26 +1487,40 @@ export const useSimStore = create<SimState>((set, get) => ({
       algorithm,
       fullSweepMode,
       fullSweepVariant,
+      explorationMode,
+      extendedExplorationPercent,
+      alternativeCount,
+      diversityFilter,
       explorationDirection,
       costMode,
       travelProfile,
       recordingLevel,
       isAutoSpeed,
       eventsPerFrame,
+      speedMultiplier,
+      durationPreset,
       compareMode,
       compareAlgorithm,
     } = get();
 
-    const hasPreSnappedEndpoints = fullSweepMode
+    const searchOptions = {
+      explorationMode,
+      extendedExplorationPercent,
+      alternativeCount,
+      diversityFilter,
+    };
+
+    const isSweepOrOptionalEnd = fullSweepMode || explorationMode === 'full_network';
+    const hasPreSnappedEndpoints = isSweepOrOptionalEnd
       ? !!initialGraph && initialGraph.nodeCount > 0 && initialStartNode !== null
       : !!initialGraph && initialGraph.nodeCount > 0 && initialStartNode !== null && initialEndNode !== null;
 
-    if (fullSweepMode && !startCoord && !hasPreSnappedEndpoints) {
-      set({ errorMessage: 'Please click the map to place a Start point for Full Network Sweep.' });
+    if (isSweepOrOptionalEnd && !startCoord && !hasPreSnappedEndpoints) {
+      set({ errorMessage: 'Please click the map to place a Start point for network exploration.' });
       return;
     }
 
-    if (!fullSweepMode && (!startCoord || !endCoord) && !hasPreSnappedEndpoints) {
+    if (!isSweepOrOptionalEnd && (!startCoord || !endCoord) && !hasPreSnappedEndpoints) {
       set({ errorMessage: 'Please click the map to place both Start and Destination points.' });
       return;
     }
@@ -1286,12 +1563,12 @@ export const useSimStore = create<SimState>((set, get) => ({
       if (
         !roadGraph ||
         startNodeId === null ||
-        (!fullSweepMode && endNodeId === null)
+        (!isSweepOrOptionalEnd && endNodeId === null)
       ) {
         set({ errorMessage: 'Please set start and destination points on the road network.' });
         return;
       }
-      const effectiveEnd = fullSweepMode ? (endNodeId ?? startNodeId) : endNodeId!;
+      const effectiveEnd = isSweepOrOptionalEnd ? (endNodeId ?? startNodeId) : endNodeId!;
       const run = runGraphAlgorithm(
         primaryAlgo,
         roadGraph,
@@ -1300,7 +1577,8 @@ export const useSimStore = create<SimState>((set, get) => ({
         costMode,
         travelProfile,
         recordingLevel,
-        effectiveDirection
+        effectiveDirection,
+        searchOptions
       );
       const compRun =
         !fullSweepMode && compareMode
@@ -1314,10 +1592,20 @@ export const useSimStore = create<SimState>((set, get) => ({
               recordingLevel,
               isDirectionSupported(compareAlgorithm, effectiveDirection, false).supported
                 ? effectiveDirection
-                : 'forward'
+                : 'forward',
+              searchOptions
             )
           : null;
-      set(applyGraphSearchResults(run, compRun, isAutoSpeed, eventsPerFrame));
+      set(
+        applyGraphSearchResults(
+          run,
+          compRun,
+          isAutoSpeed,
+          eventsPerFrame,
+          speedMultiplier,
+          durationPreset
+        )
+      );
       return;
     }
 
@@ -1405,26 +1693,83 @@ export const useSimStore = create<SimState>((set, get) => ({
           });
         }
 
-        const effectiveEnd = fullSweepMode
+        let activeGraphKey = readyState.activeGraphId || 'ad-hoc-graph';
+        let activeGraph = readyState.roadGraph;
+        let searchBounds = readyState.bounds;
+        let activeStartNode = readyState.startNodeId;
+        let activeEndNode = isSweepOrOptionalEnd
           ? readyState.endNodeId ?? readyState.startNodeId
           : readyState.endNodeId!;
 
-        const graphKey = readyState.activeGraphId || 'ad-hoc-graph';
-        const run = await computeWorkerClient.runGraphSearch(
-          graphKey,
-          readyState.roadGraph,
-          primaryAlgo,
-          readyState.startNodeId,
-          effectiveEnd,
-          costMode,
-          travelProfile,
-          effectiveRecordingLevel,
-          (reqId) => {
-            activeWorkerRequestId = reqId;
-          },
-          effectiveDirection
-        );
-        if (searchSeq !== latestSearchSeq) return;
+        const MAX_AUTO_EXPAND_ATTEMPTS = 1;
+        let run: GraphRun | null = null;
+
+        for (let attempt = 0; attempt <= MAX_AUTO_EXPAND_ATTEMPTS; attempt++) {
+          run = await computeWorkerClient.runGraphSearch(
+            activeGraphKey,
+            activeGraph,
+            primaryAlgo,
+            activeStartNode,
+            activeEndNode,
+            costMode,
+            travelProfile,
+            effectiveRecordingLevel,
+            (reqId) => {
+              activeWorkerRequestId = reqId;
+            },
+            effectiveDirection,
+            searchOptions
+          );
+          if (searchSeq !== latestSearchSeq) return;
+
+          const shouldEnlarge =
+            !isSweepOrOptionalEnd &&
+            attempt < MAX_AUTO_EXPAND_ATTEMPTS &&
+            !!searchBounds &&
+            !activeGraphKey.startsWith('bundled|') &&
+            (!run.found || doesRouteTouchGraphBoundary(activeGraph, searchBounds, run));
+
+          if (!shouldEnlarge) break;
+
+          const enlargedBounds = computeEnlargedBounds(searchBounds!, 1.45);
+          const prevArea = computeBBoxDimensionsMeters(searchBounds!).areaKm2;
+          const nextArea = computeBBoxDimensionsMeters(enlargedBounds).areaKm2;
+          if (nextArea <= prevArea * 1.05 || nextArea > MAX_BOX_AREA_KM2) {
+            break;
+          }
+
+          set({
+            toastMessage: !run.found
+              ? 'No route in current box — enlarging road network area and re-searching...'
+              : 'Route touches box boundary — enlarging road network area to check outer streets...',
+          });
+
+          const expandedOk = await get().fetchRoadsForBounds(enlargedBounds, {
+            preserveEndpoints: true,
+          });
+          if (searchSeq !== latestSearchSeq) return;
+          if (!expandedOk) break;
+
+          const expandedState = get();
+          if (
+            !expandedState.roadGraph ||
+            expandedState.roadGraph.nodeCount === 0 ||
+            expandedState.startNodeId === null ||
+            expandedState.endNodeId === null
+          ) {
+            break;
+          }
+
+          activeGraph = expandedState.roadGraph;
+          activeGraphKey = expandedState.activeGraphId || 'ad-hoc-graph';
+          searchBounds = expandedState.bounds;
+          activeStartNode = expandedState.startNodeId;
+          activeEndNode = expandedState.endNodeId;
+        }
+
+        if (!run) {
+          throw new Error('Routing worker produced no result');
+        }
 
         let compRun: GraphRun | null = null;
         if (!fullSweepMode && compareMode) {
@@ -1436,24 +1781,34 @@ export const useSimStore = create<SimState>((set, get) => ({
             ? effectiveDirection
             : 'forward';
           compRun = await computeWorkerClient.runGraphSearch(
-            graphKey,
-            readyState.roadGraph,
+            activeGraphKey,
+            activeGraph,
             compareAlgorithm,
-            readyState.startNodeId,
-            effectiveEnd,
+            activeStartNode,
+            activeEndNode,
             costMode,
             travelProfile,
             effectiveRecordingLevel,
             (reqId) => {
               activeWorkerRequestId = reqId;
             },
-            compDir
+            compDir,
+            searchOptions
           );
           if (searchSeq !== latestSearchSeq) return;
         }
         activeWorkerRequestId = null;
 
-        set(applyGraphSearchResults(run, compRun, isAutoSpeed, eventsPerFrame));
+        set(
+          applyGraphSearchResults(
+            run,
+            compRun,
+            isAutoSpeed,
+            eventsPerFrame,
+            speedMultiplier,
+            durationPreset
+          )
+        );
       } catch (err: unknown) {
         activeWorkerRequestId = null;
         if (err instanceof WorkerCancelledError || searchSeq !== latestSearchSeq) return;
@@ -1594,6 +1949,8 @@ export const useSimStore = create<SimState>((set, get) => ({
       endPoint: null,
       startNodeId: null,
       endNodeId: null,
+      startSnapInfo: null,
+      endSnapInfo: null,
       inspectedNode: null,
       inspectedEdge: null,
       currentStep: 0,
@@ -1604,8 +1961,11 @@ export const useSimStore = create<SimState>((set, get) => ({
       comparePathRevealProgress: 0,
       elapsedTimeMs: 0,
       compareElapsedTimeMs: 0,
+      liveFps: 0,
       primaryCompleted: false,
       compareCompleted: false,
+      selectedAlternativeIndex: 0,
+      isolateSelectedAlternative: false,
       finalPath: null,
       finalPathProgress: 0,
       noPathFoundReason: null,

@@ -3,6 +3,7 @@ import {
   RoadGraph,
   areNodesReachableUndirected,
   getEdgeSpeedForProfile,
+  isEdgeAllowedForProfile,
 } from '@/lib/data/buildGraph';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import { AlternativeRoute, EventCollector, GraphCostMode, GraphRun } from './types';
@@ -36,6 +37,120 @@ function runMaskedDijkstra(
 } {
   if (blockedNodes[startNode] || blockedNodes[endNode]) {
     return { path: null, visitedCount: 0, exploredEdgeDelta: 0 };
+  }
+
+  // Honor turn restrictions in Yen's spurs via edge-state Dijkstra when present
+  if (profile !== 'walking' && graph.prohibitedTurns && graph.prohibitedTurns.size > 0) {
+    const gEdge = new Float64Array(graph.edgeCount).fill(Infinity);
+    const parentEdgeState = new Int32Array(graph.edgeCount).fill(-1);
+    const closedEdge = new Uint8Array(graph.edgeCount);
+    const visitedNodesMask = new Uint8Array(graph.nodeCount);
+    const pqEdge = new PriorityQueue<number>((a, b) =>
+      a.priority !== b.priority ? a.priority - b.priority : a.item - b.item
+    );
+
+    const hasFlags = graph.edgeFlags && graph.edgeFlags.length === graph.edgeCount;
+    let visitedCount = 1;
+    visitedNodesMask[startNode] = 1;
+    let exploredEdgeDelta = 0;
+
+    for (let i = graph.offsets[startNode]; i < graph.offsets[startNode + 1]; i++) {
+      const e = graph.edgeIds[i];
+      if (blockedEdges[e]) continue;
+      if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[e], profile)) continue;
+      const v = graph.targets[i];
+      if (blockedNodes[v]) continue;
+      const spd =
+        graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
+          ? getEdgeSpeedForProfile(graph, e, profile)
+          : graph.speeds[i];
+      const cost = resolveEdgeCost(graph.lengths[i], spd, mode);
+      if (cost < gEdge[e]) {
+        gEdge[e] = cost;
+        pqEdge.push(e, cost);
+        if (collector) collector.record(e, startNode, v, 1);
+        if (exploredEdgesMask && exploredEdgesMask[e] === 0) {
+          exploredEdgesMask[e] = 1;
+          exploredEdgeDelta++;
+        }
+      }
+    }
+
+    let goalEdge = -1;
+    while (!pqEdge.isEmpty()) {
+      const e = pqEdge.pop()!;
+      if (closedEdge[e]) continue;
+      closedEdge[e] = 1;
+      const u = graph.edgeTo[e];
+      if (visitedNodesMask[u] === 0) {
+        visitedNodesMask[u] = 1;
+        visitedCount++;
+      }
+      if (collector) collector.record(e, graph.edgeFrom[e], u, 0);
+      if (u === endNode) {
+        goalEdge = e;
+        break;
+      }
+
+      const prohibitedFromE = graph.prohibitedTurns.get(e);
+      for (let i = graph.offsets[u]; i < graph.offsets[u + 1]; i++) {
+        const nextEdge = graph.edgeIds[i];
+        if (closedEdge[nextEdge] || blockedEdges[nextEdge]) continue;
+        if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[nextEdge], profile)) continue;
+        if (prohibitedFromE && prohibitedFromE.has(nextEdge)) continue;
+        const v = graph.targets[i];
+        if (blockedNodes[v]) continue;
+        const spd =
+          graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
+            ? getEdgeSpeedForProfile(graph, nextEdge, profile)
+            : graph.speeds[i];
+        const cand = gEdge[e] + resolveEdgeCost(graph.lengths[i], spd, mode);
+        if (cand < gEdge[nextEdge]) {
+          gEdge[nextEdge] = cand;
+          parentEdgeState[nextEdge] = e;
+          pqEdge.push(nextEdge, cand);
+          if (collector) collector.record(nextEdge, u, v, 1);
+          if (exploredEdgesMask && exploredEdgesMask[nextEdge] === 0) {
+            exploredEdgesMask[nextEdge] = 1;
+            exploredEdgeDelta++;
+          }
+        }
+      }
+    }
+
+    if (goalEdge === -1) {
+      return { path: null, visitedCount, exploredEdgeDelta };
+    }
+    const edges: number[] = [];
+    const nodes: number[] = [endNode];
+    let distanceMeters = 0;
+    let travelTimeSeconds = 0;
+    let currE = goalEdge;
+    while (currE !== -1) {
+      edges.push(currE);
+      nodes.push(graph.edgeFrom[currE]);
+      const len = graph.edgeLengths[currE];
+      const spd =
+        graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
+          ? getEdgeSpeedForProfile(graph, currE, profile)
+          : graph.edgeSpeeds[currE];
+      distanceMeters += len;
+      travelTimeSeconds += len / Math.max(0.1, spd);
+      currE = parentEdgeState[currE];
+    }
+    edges.reverse();
+    nodes.reverse();
+    return {
+      path: {
+        pathNodes: new Int32Array(nodes),
+        pathEdges: new Int32Array(edges),
+        distanceMeters,
+        travelTimeSeconds,
+        cost: gEdge[goalEdge],
+      },
+      visitedCount,
+      exploredEdgeDelta,
+    };
   }
 
   const gScore = new Float64Array(graph.nodeCount).fill(Infinity);
@@ -142,10 +257,12 @@ export function runGraphYensKShortest(
   mode: GraphCostMode = 'shortest',
   profile: TravelProfile = 'driving',
   recordingLevel: RecordingLevel = 'full',
-  k: number = 3
+  k: number = 3,
+  diversityFilter: boolean = false
 ): GraphRun {
   const startTime = nowMs();
   const maxK = Math.max(1, Math.min(10, Math.floor(k)));
+  const poolLimit = diversityFilter ? Math.min(20, maxK * 3) : maxK;
 
   if (!isValidGraphQuery(graph, startNode, endNode)) {
     return createEmptyGraphRun(mode, nowMs() - startTime, profile);
@@ -208,7 +325,7 @@ export function runGraphYensKShortest(
   const candidates: YenPathResult[] = [];
   const seenCandidateKeys = new Set<string>([pathKey(first.path.pathNodes)]);
 
-  for (let kth = 1; kth < maxK; kth++) {
+  for (let kth = 1; kth < poolLimit; kth++) {
     const prevPath = confirmed[kth - 1];
     const prevNodes = prevPath.pathNodes;
     const prevEdges = prevPath.pathEdges;
@@ -298,17 +415,66 @@ export function runGraphYensKShortest(
   }
 
   const best = confirmed[0];
+  const bestEdgesSet = new Set<number>(best.pathEdges);
+  const overlapWith = (a: Int32Array, b: Set<number>): number => {
+    if (a.length === 0) return 0;
+    let shared = 0;
+    for (let i = 0; i < a.length; i++) {
+      if (b.has(a[i])) shared++;
+    }
+    return shared / Math.max(a.length, b.size);
+  };
+
+  let selected = confirmed;
+  if (diversityFilter && confirmed.length > 1) {
+    const diverse: YenPathResult[] = [confirmed[0]];
+    for (let i = 1; i < confirmed.length && diverse.length < maxK; i++) {
+      const candidate = confirmed[i];
+      const tooSimilar = diverse.some((picked) => {
+        const set = new Set<number>(picked.pathEdges);
+        return overlapWith(candidate.pathEdges, set) > 0.78;
+      });
+      if (!tooSimilar) {
+        diverse.push(candidate);
+      }
+    }
+    selected = diverse;
+  } else {
+    selected = confirmed.slice(0, maxK);
+  }
+
+  const selectionKind: 'exact_k_shortest' | 'diversity_filtered' = diversityFilter
+    ? 'diversity_filtered'
+    : 'exact_k_shortest';
+
+  const enrichedAlternatives: AlternativeRoute[] = selected.map((p) => {
+    const baseCost = Math.max(1e-6, best.cost);
+    const pctDiff = ((p.cost - best.cost) / baseCost) * 100;
+    let shared = 0;
+    for (let i = 0; i < p.pathEdges.length; i++) {
+      if (bestEdgesSet.has(p.pathEdges[i])) shared++;
+    }
+    const overlapPct =
+      p.pathEdges.length > 0 ? Math.round((shared / p.pathEdges.length) * 100) : 0;
+    return {
+      pathNodes: p.pathNodes,
+      pathEdges: p.pathEdges,
+      distanceMeters: p.distanceMeters,
+      travelTimeSeconds: p.travelTimeSeconds,
+      totalCost: p.cost,
+      percentDiff: Number(pctDiff.toFixed(1)),
+      sharedEdgeOverlapPercent: overlapPct,
+      selectionKind,
+    };
+  });
+
   const finished = collector.finish();
   return {
     ...finished,
     pathNodes: best.pathNodes,
     pathEdges: best.pathEdges,
-    alternativePaths: confirmed.map((p) => ({
-      pathNodes: p.pathNodes,
-      pathEdges: p.pathEdges,
-      distanceMeters: p.distanceMeters,
-      travelTimeSeconds: p.travelTimeSeconds,
-    })),
+    alternativePaths: enrichedAlternatives,
+    alternativesMode: selectionKind,
     found: true,
     visitedNodeCount: totalVisited,
     exploredEdgeCount: totalExploredEdges,
@@ -317,5 +483,35 @@ export function runGraphYensKShortest(
     runtimeMs: nowMs() - startTime,
     mode,
     profile,
+  };
+}
+
+/**
+ * Computes up to K validated loopless alternative routes for the UI/worker layer
+ * with separate timing, overlap %, and optional diversity filtering.
+ */
+export function computeRoadAlternativeList(
+  graph: RoadGraph,
+  startNode: number,
+  endNode: number,
+  mode: GraphCostMode = 'shortest',
+  profile: TravelProfile = 'driving',
+  k: number = 3,
+  diversityFilter: boolean = false
+): { alternatives: AlternativeRoute[]; runtimeMs: number; mode: 'exact_k_shortest' | 'diversity_filtered' } {
+  const res = runGraphYensKShortest(
+    graph,
+    startNode,
+    endNode,
+    mode,
+    profile,
+    'none',
+    k,
+    diversityFilter
+  );
+  return {
+    alternatives: res.alternativePaths ?? [],
+    runtimeMs: res.runtimeMs,
+    mode: res.alternativesMode ?? (diversityFilter ? 'diversity_filtered' : 'exact_k_shortest'),
   };
 }

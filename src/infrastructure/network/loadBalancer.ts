@@ -16,6 +16,7 @@ export interface EndpointHealthSnapshot {
   totalFailures: number;
   consecutiveFailures: number;
   ewmaLatencyMs: number;
+  rateLimitedUntilMs: number;
 }
 
 interface EndpointInternalState {
@@ -30,6 +31,14 @@ interface EndpointInternalState {
   ewmaLatencyMs: number;
   circuitState: CircuitState;
   circuitOpenedUntilMs: number;
+  rateLimitedUntilMs: number;
+  halfOpenProbing: boolean;
+}
+
+export interface FailureOptions {
+  rateLimited?: boolean;
+  retryAfterSeconds?: number;
+  tripImmediately?: boolean;
 }
 
 const FAILURE_THRESHOLD = 3;
@@ -66,21 +75,29 @@ export class UpstreamLoadBalancer {
         ewmaLatencyMs: DEFAULT_LATENCY_MS,
         circuitState: 'closed',
         circuitOpenedUntilMs: 0,
+        rateLimitedUntilMs: 0,
+        halfOpenProbing: false,
       };
     });
   }
 
   private refreshCircuits(nowMs: number): void {
     for (const node of this.nodes) {
-      if (node.circuitState === 'open' && nowMs >= node.circuitOpenedUntilMs) {
+      if (
+        node.circuitState === 'open' &&
+        nowMs >= node.circuitOpenedUntilMs &&
+        nowMs >= node.rateLimitedUntilMs
+      ) {
         node.circuitState = 'half_open';
+        node.halfOpenProbing = false;
       }
     }
   }
 
   /**
-   * Returns endpoints ordered by lowest composite score (in-flight load + EWMA latency / weight)
-   * starting from rotating round-robin tie-breaker, with open circuits pushed to the back.
+   * Returns only eligible endpoints (open circuits & active rate-limit cooldowns are EXCLUDED)
+   * ordered by lowest composite score (in-flight load + EWMA latency / weight).
+   * Allows controlled single half-open recovery probes.
    */
   public selectCandidateOrder(nowMs: number = Date.now()): string[] {
     if (this.nodes.length === 0) return [];
@@ -89,15 +106,25 @@ export class UpstreamLoadBalancer {
     const startOffset = this.rrCursor % this.nodes.length;
     this.rrCursor = (this.rrCursor + 1) % this.nodes.length;
 
-    const indexed = this.nodes.map((node, i) => ({
-      node,
-      rrOrder: (i - startOffset + this.nodes.length) % this.nodes.length,
-    }));
+    const eligible: Array<{ node: EndpointInternalState; rrOrder: number }> = [];
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node = this.nodes[i];
+      if (node.circuitState === 'open') continue;
+      if (nowMs < node.rateLimitedUntilMs) continue;
+      if (node.circuitState === 'half_open' && (node.halfOpenProbing || node.activeConnections > 0)) {
+        continue;
+      }
+      eligible.push({
+        node,
+        rrOrder: (i - startOffset + this.nodes.length) % this.nodes.length,
+      });
+    }
 
-    indexed.sort((a, b) => {
-      const aOpen = a.node.circuitState === 'open' ? 1 : 0;
-      const bOpen = b.node.circuitState === 'open' ? 1 : 0;
-      if (aOpen !== bOpen) return aOpen - bOpen;
+    eligible.sort((a, b) => {
+      // Prefer closed nodes over half-open probe nodes
+      const aHalf = a.node.circuitState === 'half_open' ? 1 : 0;
+      const bHalf = b.node.circuitState === 'half_open' ? 1 : 0;
+      if (aHalf !== bHalf) return aHalf - bHalf;
 
       const scoreA =
         (a.node.ewmaLatencyMs + a.node.activeConnections * 150) / a.node.weight;
@@ -107,12 +134,30 @@ export class UpstreamLoadBalancer {
       return a.rrOrder - b.rrOrder;
     });
 
-    return indexed.map((entry) => entry.node.url);
+    return eligible.map((entry) => entry.node.url);
+  }
+
+  public getNextRetryAfterSeconds(nowMs: number = Date.now()): number {
+    this.refreshCircuits(nowMs);
+    let minWaitMs = Infinity;
+    for (const node of this.nodes) {
+      if (node.circuitState !== 'open' && nowMs >= node.rateLimitedUntilMs) {
+        return 0;
+      }
+      const until = Math.max(node.circuitOpenedUntilMs, node.rateLimitedUntilMs);
+      if (until > nowMs && until - nowMs < minWaitMs) {
+        minWaitMs = until - nowMs;
+      }
+    }
+    return Number.isFinite(minWaitMs) ? Math.max(1, Math.ceil(minWaitMs / 1000)) : 15;
   }
 
   public markRequestStart(url: string): void {
     const node = this.nodes.find((n) => n.url === url);
     if (!node) return;
+    if (node.circuitState === 'half_open') {
+      node.halfOpenProbing = true;
+    }
     node.activeConnections++;
     node.totalRequests++;
   }
@@ -125,6 +170,8 @@ export class UpstreamLoadBalancer {
     node.consecutiveFailures = 0;
     node.circuitState = 'closed';
     node.circuitOpenedUntilMs = 0;
+    node.rateLimitedUntilMs = 0;
+    node.halfOpenProbing = false;
     const boundedLatency = Math.max(1, Math.min(60_000, latencyMs));
     node.ewmaLatencyMs =
       node.totalSuccesses === 1
@@ -132,13 +179,34 @@ export class UpstreamLoadBalancer {
         : EWMA_ALPHA * boundedLatency + (1 - EWMA_ALPHA) * node.ewmaLatencyMs;
   }
 
-  public markRequestFailure(url: string, nowMs: number = Date.now()): void {
+  public markRequestFailure(
+    url: string,
+    nowMs: number = Date.now(),
+    tripOrOpts: boolean | FailureOptions = false
+  ): void {
     const node = this.nodes.find((n) => n.url === url);
     if (!node) return;
     if (node.activeConnections > 0) node.activeConnections--;
+    node.halfOpenProbing = false;
     node.totalFailures++;
     node.consecutiveFailures++;
-    if (node.consecutiveFailures >= FAILURE_THRESHOLD || node.circuitState === 'half_open') {
+
+    const opts: FailureOptions =
+      typeof tripOrOpts === 'boolean' ? { tripImmediately: tripOrOpts } : tripOrOpts;
+
+    if (opts.rateLimited) {
+      const retrySec = Math.max(5, Math.min(180, opts.retryAfterSeconds ?? 30));
+      node.rateLimitedUntilMs = Math.max(node.rateLimitedUntilMs, nowMs + retrySec * 1000);
+      node.circuitState = 'open';
+      node.circuitOpenedUntilMs = node.rateLimitedUntilMs;
+      return;
+    }
+
+    if (
+      opts.tripImmediately ||
+      node.consecutiveFailures >= FAILURE_THRESHOLD ||
+      node.circuitState === 'half_open'
+    ) {
       node.circuitState = 'open';
       node.circuitOpenedUntilMs = nowMs + CIRCUIT_COOLDOWN_MS;
     }
@@ -157,6 +225,7 @@ export class UpstreamLoadBalancer {
       totalFailures: n.totalFailures,
       consecutiveFailures: n.consecutiveFailures,
       ewmaLatencyMs: Number(n.ewmaLatencyMs.toFixed(1)),
+      rateLimitedUntilMs: n.rateLimitedUntilMs,
     }));
   }
 
@@ -171,6 +240,8 @@ export class UpstreamLoadBalancer {
       n.ewmaLatencyMs = DEFAULT_LATENCY_MS;
       n.circuitState = 'closed';
       n.circuitOpenedUntilMs = 0;
+      n.rateLimitedUntilMs = 0;
+      n.halfOpenProbing = false;
     }
   }
 }

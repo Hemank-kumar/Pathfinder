@@ -138,5 +138,19 @@ Pathfinder 2.0 supports three explicit exploration directions on `RoadGraph`:
 
 ---
 
+## Exploration Modes (Mode A / Mode B / Mode C)
+
+- **Mode A — Efficient Search**: Halts immediately once the exact mathematical stopping condition holds (e.g., $\mu \le \text{top}_F + \text{top}_B$ for Bidirectional Dijkstra).
+- **Mode B — Deep Exploration (Default)**: Balances educational exploration, records candidate bridge routes (`candidateRoutes`) and frontier intersections (`meetingEvents`), proves optimality rigorously, and supports an optional post-optimality extended sweep (`0–50%`).
+- **Mode C — Full Network Exploration**: Traverses every reachable eligible street in the region under the active travel profile (`driving` / `cycling` / `walking`), displays reachable coverage %, and preserves/reveals the exact optimal Start→End route.
+
+## Playback & Architecture Notes
+
+- **Elapsed-Time Animation**: Playback uses foreground-only wall-clock progression (`src/lib/viz/playbackTiming.ts` + `useRoadPlayback.ts`) so `10s`, `30s`, `60s`, `120s`, Custom, and Auto (`8–15s`) modes finish reliably regardless of display refresh rate, pausing automatically when backgrounded (`visibilitychange`).
+- **5-Layer Vector Canvas**: `RoadExplorationCanvas.tsx` separates Static Base Roads (cached across pan/zoom/theme/profile), Incrementally Painted & Checkpointed Settled Edges, Active Frontier / Pulses, Candidate / Optimal / K-Shortest Alternative Routes, and Snapping / Meeting Markers.
+- **Overpass Resilience & Caching**: `/api/roads` checks normalized server LRU cache and IndexedDB covering regions prior to rate-limited upstream dispatch, enforces `Retry-After` circuit cooldowns, and surfaces clear retry countdowns and offline fallback options.
+
+---
+
 ## License & Attribution
 Map tiles, geocoding results, and road vector data courtesy of **© OpenStreetMap contributors** (ODbL).

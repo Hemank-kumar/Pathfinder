@@ -29,6 +29,7 @@ import {
   GraphAlgorithmId,
   GraphCostMode,
   GraphRun,
+  GraphSearchOptions,
 } from '@/lib/algorithms/graphVersions';
 import {
   ResolvedTurnRestriction,
@@ -142,6 +143,7 @@ export type WorkerRequest =
       profile: TravelProfile;
       recordingLevel: RecordingLevel;
       explorationDirection?: ExplorationDirection;
+      options?: GraphSearchOptions;
     }
   | {
       type: 'RUN_GRID_SEARCH';

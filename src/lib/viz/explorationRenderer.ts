@@ -100,7 +100,8 @@ function isEdgeInViewport(
 }
 
 /**
- * Draws the faint background street network with viewport culling & zoom-aware detail.
+ * Draws the static background street network split between profile-accessible roads
+ * and profile-inaccessible roads (visualized in dark muted gray) with viewport culling.
  */
 export function drawBaseRoadNetwork(
   ctx: CanvasRenderingContext2D,
@@ -109,21 +110,49 @@ export function drawBaseRoadNetwork(
   roadColor: string,
   dpr: number = 1,
   viewport?: ViewportBounds,
-  zoom?: number
+  zoom?: number,
+  profile?: 'driving' | 'cycling' | 'walking',
+  inaccessibleColor?: string
 ): void {
   ctx.save();
   const zoomScale = zoom !== undefined ? Math.max(0.75, Math.min(1.5, (zoom - 11) * 0.15 + 0.85)) : 1.0;
   ctx.lineWidth = Math.max(1, 1.2 * zoomScale * dpr);
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  ctx.strokeStyle = roadColor;
 
-  ctx.beginPath();
   const { offsets, points, edgeBBoxes } = projected;
   const edgeCount = graph.edgeCount;
   const skipTiny = zoom !== undefined && zoom < 13;
+  const hasFlags =
+    profile !== undefined &&
+    graph.edgeFlags &&
+    graph.edgeFlags.length === edgeCount;
+  const flagBit = profile === 'driving' ? 1 << 4 : profile === 'cycling' ? 1 << 5 : 1 << 6;
 
+  // 1. Inaccessible roads (dark muted gray)
+  if (hasFlags && inaccessibleColor) {
+    ctx.strokeStyle = inaccessibleColor;
+    ctx.beginPath();
+    for (let i = 0; i < edgeCount; i++) {
+      if ((graph.edgeFlags[i] & flagBit) !== 0) continue;
+      if (viewport && !isEdgeInViewport(edgeBBoxes, i, viewport)) continue;
+      const start = offsets[i];
+      const end = offsets[i + 1];
+      if (end - start >= 4) {
+        ctx.moveTo(points[start], points[start + 1]);
+        for (let p = start + 2; p < end; p += 2) {
+          ctx.lineTo(points[p], points[p + 1]);
+        }
+      }
+    }
+    ctx.stroke();
+  }
+
+  // 2. Accessible street network
+  ctx.strokeStyle = roadColor;
+  ctx.beginPath();
   for (let i = 0; i < edgeCount; i++) {
+    if (hasFlags && (graph.edgeFlags[i] & flagBit) === 0) continue;
     if (viewport && !isEdgeInViewport(edgeBBoxes, i, viewport)) continue;
     if (skipTiny) {
       const bIdx = i * 4;
@@ -134,6 +163,43 @@ export function drawBaseRoadNetwork(
 
     const start = offsets[i];
     const end = offsets[i + 1];
+    if (end - start >= 4) {
+      ctx.moveTo(points[start], points[start + 1]);
+      for (let p = start + 2; p < end; p += 2) {
+        ctx.lineTo(points[p], points[p + 1]);
+      }
+    }
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Draws a dashed candidate route polyline array during exploration before optimality proof.
+ */
+export function drawDashedRouteEdges(
+  ctx: CanvasRenderingContext2D,
+  edgeIds: Int32Array | number[],
+  projected: ProjectedGeometry,
+  color: string,
+  lineWidth: number = 3,
+  dpr: number = 1,
+  dashPattern: number[] = [7, 5]
+): void {
+  if (edgeIds.length === 0) return;
+  const { offsets, points } = projected;
+  ctx.save();
+  ctx.lineWidth = lineWidth * dpr;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = color;
+  ctx.setLineDash(dashPattern.map((d) => d * dpr));
+  ctx.beginPath();
+  for (let i = 0; i < edgeIds.length; i++) {
+    const eid = edgeIds[i];
+    if (eid < 0 || eid >= offsets.length - 1) continue;
+    const start = offsets[eid];
+    const end = offsets[eid + 1];
     if (end - start >= 4) {
       ctx.moveTo(points[start], points[start + 1]);
       for (let p = start + 2; p < end; p += 2) {

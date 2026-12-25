@@ -6,8 +6,16 @@ import {
 } from '@/lib/data/buildGraph';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import { compareHeapPriority } from '../gridShared';
-import { EventCollector, GraphCostMode, GraphRun } from './types';
 import {
+  CandidateRouteSnapshot,
+  EventCollector,
+  GraphCostMode,
+  GraphRun,
+  GraphSearchOptions,
+  MeetingEventSnapshot,
+} from './types';
+import {
+  buildBidirectionalCandidateSnapshot,
   createEmptyGraphRun,
   createTrivialGraphRun,
   getNeighborEdgesForProfile,
@@ -15,6 +23,7 @@ import {
   isValidGraphQuery,
   nowMs,
   resolveEdgeCost,
+  runExtendedPostOptimalitySweep,
 } from './graphShared';
 import { runTurnAwareBidirectionalWeighted } from './graphBidirectionalTurnAware';
 
@@ -24,14 +33,17 @@ export function runGraphBidirectionalDijkstra(
   endNode: number,
   mode: GraphCostMode = 'shortest',
   profile: TravelProfile = 'driving',
-  recordingLevel: RecordingLevel = 'full'
+  recordingLevel: RecordingLevel = 'full',
+  options?: GraphSearchOptions
 ): GraphRun {
   const startTime = nowMs();
+  const explorationMode = options?.explorationMode ?? 'efficient';
 
   if (!isValidGraphQuery(graph, startNode, endNode)) {
     return {
       ...createEmptyGraphRun(mode, nowMs() - startTime, profile),
       explorationDirection: 'bidirectional',
+      explorationMode,
       meetingNode: -1,
       meetingEdge: -1,
     };
@@ -40,6 +52,7 @@ export function runGraphBidirectionalDijkstra(
     return {
       ...createTrivialGraphRun(startNode, mode, startTime, profile),
       explorationDirection: 'bidirectional',
+      explorationMode,
       meetingNode: startNode,
       meetingEdge: -1,
     };
@@ -52,6 +65,7 @@ export function runGraphBidirectionalDijkstra(
     return {
       ...createEmptyGraphRun(mode, nowMs() - startTime, profile),
       explorationDirection: 'bidirectional',
+      explorationMode,
       meetingNode: -1,
       meetingEdge: -1,
     };
@@ -70,7 +84,8 @@ export function runGraphBidirectionalDijkstra(
       profile,
       recordingLevel,
       null,
-      null
+      null,
+      options
     );
   }
 
@@ -101,6 +116,38 @@ export function runGraphBidirectionalDijkstra(
   let meetEdge = -1;
   let visitedNodeCount = 0;
   let exploredEdgeCount = 0;
+  let forwardExploredCount = 0;
+  let reverseExploredCount = 0;
+  const candidateRoutes: CandidateRouteSnapshot[] = [];
+  const meetingEvents: MeetingEventSnapshot[] = [];
+
+  const recordMeeting = (mNode: number, mEdge: number, candCost: number, improved: boolean) => {
+    if (meetingEvents.length < 80) {
+      meetingEvents.push({
+        eventIndex: collector.count,
+        nodeId: mNode,
+        edgeId: mEdge,
+        cost: candCost,
+        improved,
+      });
+    }
+    if (improved && explorationMode !== 'efficient' && candidateRoutes.length < 24) {
+      const snap = buildBidirectionalCandidateSnapshot({
+        graph,
+        startNode,
+        endNode,
+        meetNode: mNode,
+        parentNodeF,
+        parentEdgeF,
+        nextNodeB,
+        nextEdgeB,
+        profile,
+        cost: candCost,
+        eventIndex: collector.count,
+      });
+      if (snap) candidateRoutes.push(snap);
+    }
+  };
 
   while (!pqF.isEmpty() && !pqB.isEmpty()) {
     while (!pqF.isEmpty()) {
@@ -135,11 +182,19 @@ export function runGraphBidirectionalDijkstra(
 
       if (parentEdgeF[u] !== -1) {
         collector.record(parentEdgeF[u], parentNodeF[u], u, 0, 1.0, 0, distF[u], distF[u]);
+        forwardExploredCount++;
       }
-      if (settledB[u] && distF[u] + distB[u] < bestMu) {
-        bestMu = distF[u] + distB[u];
-        meetNode = u;
-        meetEdge = nextEdgeB[u] !== -1 ? nextEdgeB[u] : parentEdgeF[u];
+      if (settledB[u]) {
+        const cand = distF[u] + distB[u];
+        const edgeHint = nextEdgeB[u] !== -1 ? nextEdgeB[u] : parentEdgeF[u];
+        if (cand < bestMu) {
+          bestMu = cand;
+          meetNode = u;
+          meetEdge = edgeHint;
+          recordMeeting(u, edgeHint, cand, true);
+        } else {
+          recordMeeting(u, edgeHint, cand, false);
+        }
       }
 
       getNeighborEdgesForProfile(graph, u, profile, (v, eid, len, spd) => {
@@ -157,10 +212,16 @@ export function runGraphBidirectionalDijkstra(
             exploredEdges[eid] = 1;
             exploredEdgeCount++;
           }
-          if (distB[v] < Infinity && cand + distB[v] < bestMu) {
-            bestMu = cand + distB[v];
-            meetNode = v;
-            meetEdge = eid;
+          if (distB[v] < Infinity) {
+            const total = cand + distB[v];
+            if (total < bestMu) {
+              bestMu = total;
+              meetNode = v;
+              meetEdge = eid;
+              recordMeeting(v, eid, total, true);
+            } else {
+              recordMeeting(v, eid, total, false);
+            }
           }
         }
       });
@@ -172,11 +233,19 @@ export function runGraphBidirectionalDijkstra(
 
       if (nextEdgeB[u] !== -1) {
         collector.record(nextEdgeB[u], nextNodeB[u], u, 0, 1.0, 1, distB[u], distB[u]);
+        reverseExploredCount++;
       }
-      if (settledF[u] && distF[u] + distB[u] < bestMu) {
-        bestMu = distF[u] + distB[u];
-        meetNode = u;
-        meetEdge = parentEdgeF[u] !== -1 ? parentEdgeF[u] : nextEdgeB[u];
+      if (settledF[u]) {
+        const cand = distF[u] + distB[u];
+        const edgeHint = parentEdgeF[u] !== -1 ? parentEdgeF[u] : nextEdgeB[u];
+        if (cand < bestMu) {
+          bestMu = cand;
+          meetNode = u;
+          meetEdge = edgeHint;
+          recordMeeting(u, edgeHint, cand, true);
+        } else {
+          recordMeeting(u, edgeHint, cand, false);
+        }
       }
 
       getReverseEdgesForProfile(graph, u, profile, (prev, eid, len, spd) => {
@@ -194,14 +263,68 @@ export function runGraphBidirectionalDijkstra(
             exploredEdges[eid] = 1;
             exploredEdgeCount++;
           }
-          if (distF[prev] < Infinity && distF[prev] + cand < bestMu) {
-            bestMu = distF[prev] + cand;
-            meetNode = prev;
-            meetEdge = eid;
+          if (distF[prev] < Infinity) {
+            const total = distF[prev] + cand;
+            if (total < bestMu) {
+              bestMu = total;
+              meetNode = prev;
+              meetEdge = eid;
+              recordMeeting(prev, eid, total, true);
+            } else {
+              recordMeeting(prev, eid, total, false);
+            }
           }
         }
       });
     }
+  }
+
+  const optimalEstablishedAtEvent = collector.count;
+  if (candidateRoutes.length > 0) {
+    candidateRoutes[candidateRoutes.length - 1].isOptimalProof = true;
+  }
+
+  let extendedExplorationStartEvent: number | undefined;
+  if (
+    explorationMode === 'deep' &&
+    meetNode !== -1 &&
+    (options?.extendedExplorationPercent ?? 0) > 0
+  ) {
+    extendedExplorationStartEvent = collector.count;
+    const seedsF: number[] = [];
+    while (!pqF.isEmpty() && seedsF.length < 64) {
+      const n = pqF.pop()!;
+      if (!settledF[n]) seedsF.push(n);
+    }
+    const seedsB: number[] = [];
+    while (!pqB.isEmpty() && seedsB.length < 64) {
+      const n = pqB.pop()!;
+      if (!settledB[n]) seedsB.push(n);
+    }
+    const extF = runExtendedPostOptimalitySweep({
+      graph,
+      profile,
+      collector,
+      exploredEdges,
+      visitedNodes: settledF,
+      seedFrontier: seedsF,
+      extendedPercent: (options?.extendedExplorationPercent ?? 0) * 0.5,
+      direction: 0,
+    });
+    const extB = runExtendedPostOptimalitySweep({
+      graph,
+      profile,
+      collector,
+      exploredEdges,
+      visitedNodes: settledB,
+      seedFrontier: seedsB,
+      extendedPercent: (options?.extendedExplorationPercent ?? 0) * 0.5,
+      direction: 1,
+    });
+    visitedNodeCount += extF.addedVisitedNodes + extB.addedVisitedNodes;
+    exploredEdgeCount += extF.addedExploredEdges + extB.addedExploredEdges;
+    forwardExploredCount += extF.addedExploredEdges;
+    reverseExploredCount += extB.addedExploredEdges;
   }
 
   const finishedEvents = collector.finish();
@@ -213,14 +336,19 @@ export function runGraphBidirectionalDijkstra(
       found: false,
       visitedNodeCount,
       exploredEdgeCount,
+      forwardExploredCount,
+      reverseExploredCount,
       distanceMeters: 0,
       travelTimeSeconds: 0,
       runtimeMs: nowMs() - startTime,
       mode,
       profile,
       explorationDirection: 'bidirectional',
+      explorationMode,
       meetingNode: -1,
       meetingEdge: -1,
+      candidateRoutes,
+      meetingEvents,
     };
   }
 
@@ -265,13 +393,20 @@ export function runGraphBidirectionalDijkstra(
     found: true,
     visitedNodeCount,
     exploredEdgeCount,
+    forwardExploredCount,
+    reverseExploredCount,
     distanceMeters,
     travelTimeSeconds,
     runtimeMs: nowMs() - startTime,
     mode,
     profile,
     explorationDirection: 'bidirectional',
+    explorationMode,
     meetingNode: meetNode,
     meetingEdge: meetEdge,
+    optimalEstablishedAtEvent,
+    extendedExplorationStartEvent,
+    candidateRoutes,
+    meetingEvents,
   };
 }

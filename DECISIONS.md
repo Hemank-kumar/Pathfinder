@@ -262,6 +262,21 @@ This document tracks all key technical, architectural, and design decisions made
   - Zero known npm dependency vulnerabilities and ~43% faster production compilation (`8.5s` vs `15.0s` baseline).
   - Continuous verification covers both pure algorithm invariants and headless browser Web Worker execution without hitting external rate-limited OSM servers.
 
+---
+
+### ADR-022: Multi-Layer Caching & Resilience, Elapsed-Time Playback, 3 Exploration Modes, and 5-Layer Canvas
+- **Status:** Accepted
+- **Context:** Real-world Overpass queries occasionally produced `429 Too Many Requests` after 26s due to querying cooled mirrors sequentially before consulting cache, frame-based animation (`eventsPerFrame` + 100ms clamp) skewed playback timers relative to Auto (8–15s), bidirectional search appeared one-sided under naive frontier-size balancing without candidate-route visibility, and single-canvas redraws cleared static base layers on each frame.
+- **Decision:**
+  1. Refactor `src/infrastructure/network/overpassService.ts` and `loadBalancer.ts` so server LRU fresh/stale cache and covering-region containment checks precede local/upstream rate-limiting; enforce `10s` per-mirror / `16s` total request budgets, immediate `Retry-After` cooldowns, and exclusion of `open` / rate-limited circuits.
+  2. Introduce three explicit **Exploration Modes**: **Mode A (`efficient`)**, **Mode B (`deep`, default)** with candidate bridge route snapshots and optional extended post-optimality sweep (`extendedExplorationPercent`), and **Mode C (`full_network`)** traversing all reachable eligible roads while computing and preserving exact shortest/fastest Start→End routes.
+  3. Replace frame-count stepping with foreground-only wall-clock progression (`advancePlaybackByElapsedTime`, `visibilitychange` suspension, presets `10s..120s`, `0.25x..10x`, `Instant`, no 100ms foreground delta clamp loss).
+  4. Split `RoadExplorationCanvas` into 5 stacked canvas layers (Static Base Roads w/ profile access tint, Incremental & Checkpointed Settled Edges, Active Frontier & Pulses, Dashed Candidate + Optimal + Yen's K-Shortest Alternative Routes, Start/End Snapping & Pulsing Meeting Points).
+- **Consequences:**
+  - Repeats or covering requests return immediately from cache without external Overpass pressure.
+  - Playback timing remains accurate under variable frame rates, tab switching, and mid-run speed switches.
+
+
 
 
 

@@ -363,6 +363,24 @@ export class SpatialIndex {
         return;
       }
 
+      // When multiple roads sit equidistantly near a click (e.g., an isolated 2-node footpath vs
+      // the main connected road network), bias slightly against tiny (<4-node) disconnected fragments.
+      let componentPenaltyMeters = 0;
+      if (
+        this.graph.componentIds &&
+        this.graph.componentSizes &&
+        this.graph.componentCount > 1
+      ) {
+        const fromNode = this.graph.edgeFrom[edgeId];
+        const compId = this.graph.componentIds[fromNode];
+        const compSize = this.graph.componentSizes[compId] ?? this.graph.nodeCount;
+        const largestSize =
+          this.graph.componentSizes[this.graph.largestComponentId] ?? this.graph.nodeCount;
+        if (compSize < 4 && largestSize >= 8) {
+          componentPenaltyMeters = 35;
+        }
+      }
+
       const geom = this.graph.edgeGeometries[edgeId];
       if (!geom || geom.length < 2) return;
 
@@ -387,9 +405,10 @@ export class SpatialIndex {
         const projX = ax + t * dx;
         const projY = ay + t * dy;
         const dist = Math.hypot(projX, projY);
+        const effectiveScore = dist + componentPenaltyMeters;
 
-        if (dist < bestDist) {
-          bestDist = dist;
+        if (effectiveScore < bestDist) {
+          bestDist = effectiveScore;
           bestEdgeId = edgeId;
           bestLat = aLat + t * (bLat - aLat);
           bestLng = aLng + t * (bLng - aLng);
@@ -446,13 +465,14 @@ export class SpatialIndex {
     );
     const closerNodeId = distToFrom <= distToTo ? fromNode : toNode;
 
+    const exactDistanceMeters = haversineDistanceMeters(lat, lng, bestLat, bestLng);
     return {
       edgeId: bestEdgeId,
       nodeId: closerNodeId,
       snappedLat: bestLat,
       snappedLng: bestLng,
-      distanceMeters: bestDist,
-      isFar: bestDist > 150,
+      distanceMeters: exactDistanceMeters,
+      isFar: exactDistanceMeters > 150,
       fractionAlongEdge: bestFraction,
       componentId:
         this.graph.componentIds && this.graph.componentIds.length === this.graph.nodeCount

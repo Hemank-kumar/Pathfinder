@@ -110,7 +110,8 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
           req.costMode,
           req.profile,
           req.recordingLevel,
-          req.explorationDirection ?? 'forward'
+          req.explorationDirection ?? 'forward',
+          req.options
         );
         const transferables = collectGraphRunTransferables(run);
         post(

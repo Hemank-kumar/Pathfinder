@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import {
   geocodeRateLimiter,
   roadsRateLimiter,
+  upstreamRoadsRateLimiter,
 } from '@/infrastructure/network/rateLimiter';
 import { overpassLoadBalancer } from '@/infrastructure/network/loadBalancer';
 
@@ -19,6 +20,7 @@ export async function GET() {
     rateLimiters: {
       geocode: geocodeRateLimiter.getStats(),
       roads: roadsRateLimiter.getStats(),
+      upstreamRoads: upstreamRoadsRateLimiter.getStats(),
     },
   });
 }

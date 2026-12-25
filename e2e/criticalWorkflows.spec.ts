@@ -349,6 +349,9 @@ test.describe('Pathfinder 2.0 Critical Browser Workflows', () => {
     await page.mouse.click(box.x + box.width * 0.42, box.y + box.height * 0.50);
     await page.mouse.click(box.x + box.width * 0.58, box.y + box.height * 0.52);
 
+    // Select A* which supports Forward, Reverse, and Bidirectional exploration
+    await page.getByLabel('Search algorithm').selectOption('astar');
+
     // 1. Switch to Reverse -> run -> shows Searching from End badge and <- entries
     await page.getByRole('radio', { name: 'Reverse' }).click();
     await page.getByRole('button', { name: /Run road exploration/i }).click();
@@ -360,7 +363,7 @@ test.describe('Pathfinder 2.0 Critical Browser Workflows', () => {
     await page.getByRole('radio', { name: 'Bi-Dir' }).click();
     await page.getByRole('button', { name: /Run road exploration/i }).click();
     await expect(page.getByText(/Frontiers met — path found/i)).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByText(/Rev ←/i)).toBeVisible();
+    await expect(page.getByText(/Rev ←/i)).toBeVisible({ timeout: 10_000 });
 
     // 3. Switch algorithm to DFS -> Bidirectional button becomes disabled with reason
     await page.getByLabel('Search algorithm').selectOption('dfs');

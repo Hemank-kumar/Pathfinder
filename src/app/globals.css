@@ -34,14 +34,19 @@
     --warning-bg:    #fefce8;
 
     /* Canvas / algorithm visualization (high-contrast expressive colors) */
-    --viz-wall:      rgba(24, 24, 27, 0.55);
-    --viz-road:      rgba(100, 116, 139, 0.30);
-    --viz-visited:   #0ea5e9;                    /* vivid sky blue */
-    --viz-frontier:  #f59e0b;                    /* bright amber gold */
-    --viz-path:      #10b981;                    /* vivid emerald green */
-    --viz-start:     #16a34a;
-    --viz-end:       #dc2626;
-    --viz-head:      #ffffff;                    /* active exploration pointer */
+    --viz-wall:         rgba(24, 24, 27, 0.55);
+    --viz-road:         rgba(100, 116, 139, 0.34);
+    --viz-inaccessible: rgba(71, 85, 105, 0.20);
+    --viz-visited:      #06b6d4;                    /* Forward explored: cyan */
+    --viz-frontier:     #facc15;                    /* Forward frontier: bright yellow */
+    --viz-rev-visited:  #8b5cf6;                    /* Reverse explored: purple */
+    --viz-rev-frontier: #d946ef;                    /* Reverse frontier: magenta */
+    --viz-shared:       #ffffff;                    /* Shared explored: white highlight */
+    --viz-candidate:    #f59e0b;                    /* Candidate route: amber */
+    --viz-path:         #10b981;                    /* Final optimal route: bright green */
+    --viz-start:        #16a34a;
+    --viz-end:          #dc2626;
+    --viz-head:         #ffffff;                    /* Meeting point / active pointer */
   }
 
   .dark {
@@ -64,24 +69,33 @@
     --success-bg:    #0f2417;
     --warning:       #facc15;
     --warning-bg:    #2a2410;
-    --viz-wall:      rgba(0, 0, 0, 0.6);
-    --viz-road:      rgba(255, 255, 255, 0.16);
-    --viz-visited:   #38bdf8;                    /* electric sky blue */
-    --viz-frontier:  #fbbf24;                    /* brilliant amber yellow */
-    --viz-path:      #4ade80;                    /* bright emerald green */
-    --viz-start:     #4ade80;
-    --viz-end:       #f87171;
-    --viz-head:      #ffffff;
+    --viz-wall:         rgba(0, 0, 0, 0.6);
+    --viz-road:         rgba(148, 163, 184, 0.22);
+    --viz-inaccessible: rgba(71, 85, 105, 0.14);
+    --viz-visited:      #06b6d4;                    /* Forward explored: cyan */
+    --viz-frontier:     #fde047;                    /* Forward frontier: bright yellow */
+    --viz-rev-visited:  #8b5cf6;                    /* Reverse explored: purple */
+    --viz-rev-frontier: #ec4899;                    /* Reverse frontier: magenta */
+    --viz-shared:       #ffffff;                    /* Shared explored: white highlight */
+    --viz-candidate:    #f59e0b;                    /* Candidate route: amber */
+    --viz-path:         #22c55e;                    /* Final optimal route: bright green */
+    --viz-start:        #22c55e;
+    --viz-end:          #ef4444;
+    --viz-head:         #ffffff;
   }
 
   /* Color-blind friendly palette option (5.9) */
   [data-palette="cb"] {
-    --viz-visited:   #2563eb;                    /* royal blue */
-    --viz-frontier:  #ea580c;                    /* bright orange */
-    --viz-path:      #facc15;                    /* bright yellow */
-    --viz-start:     #facc15;
-    --viz-end:       #d946ef;                    /* magenta */
-    --viz-head:      #ffffff;
+    --viz-visited:      #0ea5e9;                    /* sky blue */
+    --viz-frontier:     #facc15;                    /* yellow */
+    --viz-rev-visited:  #a855f7;                    /* violet */
+    --viz-rev-frontier: #f97316;                    /* orange */
+    --viz-shared:       #ffffff;                    /* white */
+    --viz-candidate:    #fb923c;                    /* warm amber-orange */
+    --viz-path:         #22c55e;                    /* high-contrast green */
+    --viz-start:        #22c55e;
+    --viz-end:          #e11d48;                    /* crimson rose */
+    --viz-head:         #ffffff;
   }
 }
 

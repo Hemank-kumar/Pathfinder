@@ -7,22 +7,23 @@ export function Legend() {
   const [collapsed, setCollapsed] = useState(false);
 
   const legendItems = [
-    { label: 'Start point', color: 'var(--viz-start)', border: true },
-    { label: 'End point', color: 'var(--viz-end)', border: true },
+    { label: 'Start intersection', color: 'var(--viz-start)', border: true },
+    { label: 'Destination', color: 'var(--viz-end)', border: true },
     { label: 'Forward frontier (→)', color: 'var(--viz-frontier)', border: false },
     { label: 'Forward explored (→)', color: 'var(--viz-visited)', border: false },
-    { label: 'Reverse frontier (←)', color: '#d946ef', border: false },
-    { label: 'Reverse explored (←)', color: '#8b5cf6', border: false },
-    { label: 'Frontiers met / bridge', color: '#22d3ee', border: false },
-    { label: 'Final route', color: 'var(--viz-path)', border: false },
-    { label: 'Street network', color: 'var(--viz-road)', border: true },
+    { label: 'Reverse frontier (←)', color: 'var(--viz-rev-frontier)', border: false },
+    { label: 'Reverse explored (←)', color: 'var(--viz-rev-visited)', border: false },
+    { label: 'Shared / meeting point', color: 'var(--viz-shared)', border: true },
+    { label: 'Candidate route (dashed)', color: 'var(--viz-candidate)', border: false },
+    { label: 'Final optimal route', color: 'var(--viz-path)', border: false },
+    { label: 'Accessible / blocked roads', color: 'var(--viz-road)', border: true },
   ];
 
   return (
     <div
       role="region"
       aria-label="Algorithm color legend"
-      className="bg-surface border border-line rounded-md shadow-sm p-3 text-xs text-fg w-44 select-none"
+      className="bg-surface border border-line rounded-md shadow-sm p-3 text-xs text-fg w-48 select-none"
     >
       <div
         className="flex items-center justify-between cursor-pointer"

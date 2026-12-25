@@ -6,8 +6,15 @@ import {
 } from '@/lib/data/buildGraph';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import { compareHeapPriority } from '../gridShared';
-import { EventCollector, GraphCostMode, GraphRun } from './types';
-import { nowMs, resolveEdgeCost } from './graphShared';
+import {
+  CandidateRouteSnapshot,
+  EventCollector,
+  GraphCostMode,
+  GraphRun,
+  GraphSearchOptions,
+  MeetingEventSnapshot,
+} from './types';
+import { nowMs, resolveEdgeCost, runExtendedPostOptimalitySweep } from './graphShared';
 
 /**
  * Turn-restriction-aware bidirectional edge-state search for directed RoadGraphs.
@@ -24,10 +31,12 @@ export function runTurnAwareBidirectionalWeighted(
   profile: TravelProfile,
   recordingLevel: RecordingLevel,
   heuristicF: ((nodeId: number) => number) | null,
-  heuristicB: ((nodeId: number) => number) | null
+  heuristicB: ((nodeId: number) => number) | null,
+  options?: GraphSearchOptions
 ): GraphRun {
   const startTime = nowMs();
   const useHeuristic = heuristicF !== null && heuristicB !== null;
+  const explorationMode = options?.explorationMode ?? 'efficient';
 
   const collector = new EventCollector(
     Math.min(100000, Math.max(1024, graph.edgeCount * 2)),
@@ -58,6 +67,60 @@ export function runTurnAwareBidirectionalWeighted(
   let meetEdgeB = -1;
   let meetingNode = -1;
   let meetingEdge = -1;
+  let forwardExploredCount = 0;
+  let reverseExploredCount = 0;
+  const candidateRoutes: CandidateRouteSnapshot[] = [];
+  const meetingEvents: MeetingEventSnapshot[] = [];
+
+  const recordEdgeMeeting = (mNode: number, mEdge: number, candCost: number, improved: boolean, eF: number, eB: number) => {
+    if (meetingEvents.length < 80) {
+      meetingEvents.push({
+        eventIndex: collector.count,
+        nodeId: mNode,
+        edgeId: mEdge,
+        cost: candCost,
+        improved,
+      });
+    }
+    if (improved && explorationMode !== 'efficient' && candidateRoutes.length < 24) {
+      const fE: number[] = [];
+      let cF = eF;
+      while (cF !== -1 && fE.length <= graph.edgeCount) {
+        fE.push(cF);
+        cF = parentEdgeF[cF];
+      }
+      fE.reverse();
+      const bE: number[] = [];
+      let cB = eB;
+      while (cB !== -1 && bE.length <= graph.edgeCount) {
+        bE.push(cB);
+        cB = childEdgeB[cB];
+      }
+      const combinedEdges = [...fE, ...bE];
+      const combinedNodes = [startNode];
+      let dMeters = 0;
+      let tSec = 0;
+      for (const eid of combinedEdges) {
+        combinedNodes.push(graph.edgeTo[eid]);
+        const len = graph.edgeLengths[eid];
+        const spd =
+          graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
+            ? getEdgeSpeedForProfile(graph, eid, profile)
+            : graph.edgeSpeeds[eid];
+        dMeters += len;
+        tSec += len / Math.max(0.1, spd);
+      }
+      candidateRoutes.push({
+        eventIndex: collector.count,
+        cost: candCost,
+        distanceMeters: dMeters,
+        travelTimeSeconds: tSec,
+        pathNodes: combinedNodes,
+        pathEdges: combinedEdges,
+        meetNode: mNode,
+      });
+    }
+  };
 
   const hasFlags = graph.edgeFlags && graph.edgeFlags.length === graph.edgeCount;
 
@@ -165,6 +228,7 @@ export function runTurnAwareBidirectionalWeighted(
       }
       const hSettled = heuristicF ? heuristicF(u) : 0;
       collector.record(eF, graph.edgeFrom[eF], u, 0, 1.0, 0, gF[eF], gF[eF] + hSettled);
+      forwardExploredCount++;
 
       if (u === endNode && gF[eF] < bestMu) {
         bestMu = gF[eF];
@@ -172,6 +236,7 @@ export function runTurnAwareBidirectionalWeighted(
         meetEdgeB = -1;
         meetingNode = u;
         meetingEdge = eF;
+        recordEdgeMeeting(u, eF, bestMu, true, eF, -1);
       }
 
       const prohibited = graph.prohibitedTurns.get(eF);
@@ -180,12 +245,18 @@ export function runTurnAwareBidirectionalWeighted(
         if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[nextEdge], profile)) continue;
         if (prohibited && prohibited.has(nextEdge)) continue;
 
-        if (gB[nextEdge] < Infinity && gF[eF] + gB[nextEdge] < bestMu) {
-          bestMu = gF[eF] + gB[nextEdge];
-          meetEdgeF = eF;
-          meetEdgeB = nextEdge;
-          meetingNode = u;
-          meetingEdge = nextEdge;
+        if (gB[nextEdge] < Infinity) {
+          const total = gF[eF] + gB[nextEdge];
+          if (total < bestMu) {
+            bestMu = total;
+            meetEdgeF = eF;
+            meetEdgeB = nextEdge;
+            meetingNode = u;
+            meetingEdge = nextEdge;
+            recordEdgeMeeting(u, nextEdge, total, true, eF, nextEdge);
+          } else {
+            recordEdgeMeeting(u, nextEdge, total, false, eF, nextEdge);
+          }
         }
 
         if (settledF[nextEdge]) continue;
@@ -221,6 +292,7 @@ export function runTurnAwareBidirectionalWeighted(
       }
       const hSettled = heuristicB ? heuristicB(u) : 0;
       collector.record(eB, graph.edgeTo[eB], u, 0, 1.0, 1, gB[eB], gB[eB] + hSettled);
+      reverseExploredCount++;
 
       if (u === startNode && gB[eB] < bestMu) {
         bestMu = gB[eB];
@@ -228,6 +300,7 @@ export function runTurnAwareBidirectionalWeighted(
         meetEdgeB = eB;
         meetingNode = u;
         meetingEdge = eB;
+        recordEdgeMeeting(u, eB, bestMu, true, -1, eB);
       }
 
       if (graph.revOffsets && graph.revOffsets.length === graph.nodeCount + 1) {
@@ -237,12 +310,18 @@ export function runTurnAwareBidirectionalWeighted(
           const prohibitedFromPrev = graph.prohibitedTurns.get(prevEdge);
           if (prohibitedFromPrev && prohibitedFromPrev.has(eB)) continue;
 
-          if (gF[prevEdge] < Infinity && gF[prevEdge] + gB[eB] < bestMu) {
-            bestMu = gF[prevEdge] + gB[eB];
-            meetEdgeF = prevEdge;
-            meetEdgeB = eB;
-            meetingNode = u;
-            meetingEdge = eB;
+          if (gF[prevEdge] < Infinity) {
+            const total = gF[prevEdge] + gB[eB];
+            if (total < bestMu) {
+              bestMu = total;
+              meetEdgeF = prevEdge;
+              meetEdgeB = eB;
+              meetingNode = u;
+              meetingEdge = eB;
+              recordEdgeMeeting(u, eB, total, true, prevEdge, eB);
+            } else {
+              recordEdgeMeeting(u, eB, total, false, prevEdge, eB);
+            }
           }
 
           if (settledB[prevEdge]) continue;
@@ -270,6 +349,34 @@ export function runTurnAwareBidirectionalWeighted(
     }
   }
 
+  const optimalEstablishedAtEvent = collector.count;
+  if (candidateRoutes.length > 0) {
+    candidateRoutes[candidateRoutes.length - 1].isOptimalProof = true;
+  }
+
+  let extendedExplorationStartEvent: number | undefined;
+  if (
+    explorationMode === 'deep' &&
+    (meetEdgeF !== -1 || meetEdgeB !== -1) &&
+    (options?.extendedExplorationPercent ?? 0) > 0
+  ) {
+    extendedExplorationStartEvent = collector.count;
+    const seedNodes = meetingNode >= 0 ? [meetingNode] : [startNode, endNode];
+    const ext = runExtendedPostOptimalitySweep({
+      graph,
+      profile,
+      collector,
+      exploredEdges,
+      visitedNodes: new Uint8Array(visitedNodes),
+      seedFrontier: seedNodes,
+      extendedPercent: options?.extendedExplorationPercent ?? 0,
+      direction: 0,
+    });
+    visitedNodeCount += ext.addedVisitedNodes;
+    exploredEdgeCount += ext.addedExploredEdges;
+    forwardExploredCount += ext.addedExploredEdges;
+  }
+
   const finishedEvents = collector.finish();
   if ((meetEdgeF === -1 && meetEdgeB === -1) || !Number.isFinite(bestMu)) {
     return {
@@ -279,14 +386,19 @@ export function runTurnAwareBidirectionalWeighted(
       found: false,
       visitedNodeCount,
       exploredEdgeCount,
+      forwardExploredCount,
+      reverseExploredCount,
       distanceMeters: 0,
       travelTimeSeconds: 0,
       runtimeMs: nowMs() - startTime,
       mode,
       profile,
       explorationDirection: 'bidirectional',
+      explorationMode,
       meetingNode: -1,
       meetingEdge: -1,
+      candidateRoutes,
+      meetingEvents,
     };
   }
 
@@ -328,13 +440,20 @@ export function runTurnAwareBidirectionalWeighted(
     found: true,
     visitedNodeCount,
     exploredEdgeCount,
+    forwardExploredCount,
+    reverseExploredCount,
     distanceMeters,
     travelTimeSeconds,
     runtimeMs: nowMs() - startTime,
     mode,
     profile,
     explorationDirection: 'bidirectional',
+    explorationMode,
     meetingNode,
     meetingEdge,
+    optimalEstablishedAtEvent,
+    extendedExplorationStartEvent,
+    candidateRoutes,
+    meetingEvents,
   };
 }

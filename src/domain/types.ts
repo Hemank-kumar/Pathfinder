@@ -26,6 +26,30 @@ export type RecordingLevel = 'none' | 'compact' | 'full';
 
 export type ExplorationDirection = 'forward' | 'reverse' | 'bidirectional';
 
+export type ExplorationMode = 'efficient' | 'deep' | 'full_network';
+
+export type RoutingObjective = 'shortest' | 'fastest' | 'fewest_hops';
+
+export type PlaybackDurationPreset =
+  | 'quick_10s'
+  | 'normal_30s'
+  | 'detailed_60s'
+  | 'deep_120s'
+  | 'custom'
+  | 'unrestricted';
+
+export interface SnapMetadata {
+  selectedCoord: LatLng;
+  snappedCoord: LatLng;
+  distanceMeters: number;
+  isFar: boolean;
+  streetName?: string;
+  highwayType?: string;
+  nodeId: number | null;
+  edgeId?: number;
+  componentId?: number;
+}
+
 export interface RoadWay {
   id: number;
   type: string;

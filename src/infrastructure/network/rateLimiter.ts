@@ -126,3 +126,8 @@ export function buildRateLimitHeaders(
 
 export const geocodeRateLimiter = new SlidingWindowRateLimiter('geocode', 30, 60_000);
 export const roadsRateLimiter = new SlidingWindowRateLimiter('roads', 20, 60_000);
+export const upstreamRoadsRateLimiter = new SlidingWindowRateLimiter(
+  'roads-upstream',
+  10,
+  60_000
+);

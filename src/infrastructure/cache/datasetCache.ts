@@ -8,7 +8,7 @@ import { RoadGraph } from '@/lib/data/buildGraph';
 import { GridMatrixData } from '@/lib/data/rasterize';
 
 export const CACHE_SCHEMA_VERSION = 'v2';
-export const GRAPH_BUILDER_VERSION = '2.0.0';
+export const GRAPH_BUILDER_VERSION = '2.1.0';
 
 const DB_NAME = 'pathfinder_v2_cache';
 const DB_VERSION = 1;
@@ -153,6 +153,8 @@ export class DatasetCacheManager {
   private dbPromise: Promise<IDBDatabase | null> | null = null;
   private readonly maxIdbBytes: number;
   private readonly maxIdbEntries: number;
+  private hits = 0;
+  private misses = 0;
 
   constructor(
     maxIdbBytes: number = MAX_IDB_BYTES,
@@ -160,6 +162,38 @@ export class DatasetCacheManager {
   ) {
     this.maxIdbBytes = maxIdbBytes;
     this.maxIdbEntries = maxIdbEntries;
+  }
+
+  public getCacheStats(): { hits: number; misses: number; memoryEntries: number } {
+    return {
+      hits: this.hits,
+      misses: this.misses,
+      memoryEntries: this.memory.size(),
+    };
+  }
+
+  public async findCoveringNetwork(
+    bounds: MapBounds,
+    providerId: string,
+    profile: TravelProfile = 'driving'
+  ): Promise<LoadedNetworkBundle | null> {
+    const datasets = await this.listDatasets();
+    const expectedPrefix = `${CACHE_SCHEMA_VERSION}|${providerId}|gb:${GRAPH_BUILDER_VERSION}|p:${profile}|`;
+    const eps = 1e-4;
+    for (const meta of datasets) {
+      if (meta.providerId !== providerId) continue;
+      if (meta.source === 'osm' && !meta.key.startsWith(expectedPrefix)) continue;
+      const b = meta.bounds;
+      if (
+        b.south <= bounds.south + eps &&
+        b.west <= bounds.west + eps &&
+        b.north >= bounds.north - eps &&
+        b.east >= bounds.east - eps
+      ) {
+        return this.getNetwork(meta.key);
+      }
+    }
+    return null;
   }
 
   private openDB(): Promise<IDBDatabase | null> {
@@ -261,6 +295,7 @@ export class DatasetCacheManager {
     const now = Date.now();
     const memHit = this.memory.get(key, now);
     if (memHit) {
+      this.hits++;
       memHit.meta.lastAccessedAt = now;
       return memHit;
     }
@@ -268,11 +303,16 @@ export class DatasetCacheManager {
     const db = await this.openDB();
     if (!db) {
       const fb = this.fallbackStore.get(key);
-      if (!fb) return null;
-      if (now >= fb.meta.expiresAt) {
-        this.fallbackStore.delete(key);
+      if (!fb) {
+        this.misses++;
         return null;
       }
+      if (now >= fb.meta.expiresAt) {
+        this.fallbackStore.delete(key);
+        this.misses++;
+        return null;
+      }
+      this.hits++;
       fb.meta.lastAccessedAt = now;
       const loaded: LoadedNetworkBundle = {
         meta: fb.meta,
@@ -292,11 +332,17 @@ export class DatasetCacheManager {
       req.onerror = () => resolve(null);
     });
 
-    if (!record) return null;
-    if (now >= record.meta.expiresAt) {
-      await this.deleteDataset(key);
+    if (!record) {
+      this.misses++;
       return null;
     }
+    if (now >= record.meta.expiresAt) {
+      await this.deleteDataset(key);
+      this.misses++;
+      return null;
+    }
+
+    this.hits++;
 
     record.meta.lastAccessedAt = now;
     const loaded: LoadedNetworkBundle = {

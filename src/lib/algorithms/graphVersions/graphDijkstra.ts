@@ -6,7 +6,13 @@ import {
   isEdgeAllowedForProfile,
 } from '@/lib/data/buildGraph';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
-import { EventCollector, GraphCostMode, GraphRun } from './types';
+import {
+  CandidateRouteSnapshot,
+  EventCollector,
+  GraphCostMode,
+  GraphRun,
+  GraphSearchOptions,
+} from './types';
 import {
   createEmptyGraphRun,
   createTrivialGraphRun,
@@ -14,7 +20,9 @@ import {
   getNeighborEdgesForProfile,
   isValidGraphQuery,
   nowMs,
+  reconstructGraphPath,
   resolveEdgeCost,
+  runExtendedPostOptimalitySweep,
 } from './graphShared';
 
 function runTurnAwareDijkstra(
@@ -175,9 +183,11 @@ export function runGraphDijkstra(
   endNode: number,
   mode: GraphCostMode = 'shortest',
   profile: TravelProfile = 'driving',
-  recordingLevel: RecordingLevel = 'full'
+  recordingLevel: RecordingLevel = 'full',
+  options?: GraphSearchOptions
 ): GraphRun {
   const startTime = nowMs();
+  const explorationMode = options?.explorationMode ?? 'efficient';
 
   if (!isValidGraphQuery(graph, startNode, endNode)) {
     return createEmptyGraphRun(mode, nowMs() - startTime, profile);
@@ -200,15 +210,18 @@ export function runGraphDijkstra(
     graph.prohibitedTurns &&
     graph.prohibitedTurns.size > 0
   ) {
-    return runTurnAwareDijkstra(
-      graph,
-      startNode,
-      endNode,
-      mode,
-      profile,
-      startTime,
-      recordingLevel
-    );
+    return {
+      ...runTurnAwareDijkstra(
+        graph,
+        startNode,
+        endNode,
+        mode,
+        profile,
+        startTime,
+        recordingLevel
+      ),
+      explorationMode,
+    };
   }
 
   const collector = new EventCollector(
@@ -230,6 +243,7 @@ export function runGraphDijkstra(
   let visitedNodeCount = 0;
   let exploredEdgeCount = 0;
   let found = false;
+  const candidateRoutes: CandidateRouteSnapshot[] = [];
 
   while (!pq.isEmpty()) {
     const u = pq.pop();
@@ -265,11 +279,55 @@ export function runGraphDijkstra(
           exploredEdges[edgeId] = 1;
           exploredEdgeCount++;
         }
+
+        if (v === endNode && explorationMode !== 'efficient' && candidateRoutes.length < 24) {
+          const candPath = reconstructGraphPath(graph, startNode, endNode, parentNode, parentEdge, profile);
+          candidateRoutes.push({
+            eventIndex: collector.count,
+            cost: tentativeG,
+            distanceMeters: candPath.distanceMeters,
+            travelTimeSeconds: candPath.travelTimeSeconds,
+            pathNodes: Array.from(candPath.pathNodes),
+            pathEdges: Array.from(candPath.pathEdges),
+            isOptimalProof: false,
+          });
+        }
       }
     });
   }
 
-  return finalizeGraphRun(
+  const optimalEstablishedAtEvent = collector.count;
+  if (candidateRoutes.length > 0) {
+    candidateRoutes[candidateRoutes.length - 1].isOptimalProof = true;
+  }
+
+  let extendedExplorationStartEvent: number | undefined;
+  if (
+    explorationMode === 'deep' &&
+    found &&
+    (options?.extendedExplorationPercent ?? 0) > 0
+  ) {
+    extendedExplorationStartEvent = collector.count;
+    const seeds: number[] = [endNode];
+    while (!pq.isEmpty() && seeds.length < 64) {
+      const n = pq.pop()!;
+      if (!visited[n]) seeds.push(n);
+    }
+    const ext = runExtendedPostOptimalitySweep({
+      graph,
+      profile,
+      collector,
+      exploredEdges,
+      visitedNodes: visited,
+      seedFrontier: seeds,
+      extendedPercent: options?.extendedExplorationPercent ?? 0,
+      direction: 0,
+    });
+    visitedNodeCount += ext.addedVisitedNodes;
+    exploredEdgeCount += ext.addedExploredEdges;
+  }
+
+  const result = finalizeGraphRun(
     collector,
     graph,
     startNode,
@@ -283,4 +341,14 @@ export function runGraphDijkstra(
     startTime,
     profile
   );
+
+  return {
+    ...result,
+    explorationMode,
+    forwardExploredCount: exploredEdgeCount,
+    reverseExploredCount: 0,
+    optimalEstablishedAtEvent,
+    extendedExplorationStartEvent,
+    candidateRoutes,
+  };
 }

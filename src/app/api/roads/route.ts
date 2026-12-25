@@ -1,287 +1,45 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { RawTurnRestriction, RoadWay, TurnRestrictionKind } from '@/domain/types';
-import { overpassLoadBalancer } from '@/infrastructure/network/loadBalancer';
 import {
   buildRateLimitHeaders,
   extractClientKey,
   roadsRateLimiter,
+  upstreamRoadsRateLimiter,
 } from '@/infrastructure/network/rateLimiter';
+import {
+  RoadProviderError,
+  canServeFromServerCache,
+  resolveRoadNetworkForBounds,
+} from '@/infrastructure/network/overpassService';
 
-interface CacheEntry {
-  timestamp: number;
-  roads: RoadWay[];
-  turnRestrictions: RawTurnRestriction[];
-}
-
-const CACHE_TTL_MS = 60 * 60 * 1000;
-const MAX_CACHE_ENTRIES = 25;
-const UPSTREAM_TIMEOUT_MS = 18_000;
-const MAX_WAYS = 40_000;
-const MIN_REQUEST_INTERVAL_MS = 250;
-
-const roadCache = new Map<string, CacheEntry>();
-const inFlight = new Map<
-  string,
-  Promise<{ roads: RoadWay[]; turnRestrictions: RawTurnRestriction[] }>
->();
-
-let throttleChain: Promise<void> = Promise.resolve();
-let lastRequestMs = 0;
-
-function scheduleRoadSlot(): Promise<void> {
-  const slot = throttleChain.then(async () => {
-    const now = Date.now();
-    const waitMs = Math.max(0, MIN_REQUEST_INTERVAL_MS - (now - lastRequestMs));
-    if (waitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-    }
-    lastRequestMs = Date.now();
-  });
-  throttleChain = slot.catch(() => {});
-  return slot;
-}
-
-function getCachedRoads(key: string): CacheEntry | null {
-  const entry = roadCache.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.timestamp >= CACHE_TTL_MS) {
-    roadCache.delete(key);
-    return null;
+function structuredError(
+  status: number,
+  code: string,
+  message: string,
+  extraHeaders: Record<string, string> = {},
+  retryAfter?: number,
+  retryable: boolean = false,
+  source: string = 'api/roads'
+) {
+  const headers: Record<string, string> = { ...extraHeaders };
+  if (typeof retryAfter === 'number' && retryAfter > 0 && !headers['Retry-After']) {
+    headers['Retry-After'] = String(retryAfter);
   }
-  roadCache.delete(key);
-  roadCache.set(key, entry);
-  return entry;
-}
-
-function setBoundedRoadCache(
-  key: string,
-  roads: RoadWay[],
-  turnRestrictions: RawTurnRestriction[]
-): void {
-  if (roadCache.has(key)) {
-    roadCache.delete(key);
-  } else if (roadCache.size >= MAX_CACHE_ENTRIES) {
-    const oldestKey = roadCache.keys().next().value;
-    if (oldestKey !== undefined) roadCache.delete(oldestKey);
-  }
-  roadCache.set(key, { timestamp: Date.now(), roads, turnRestrictions });
-}
-
-function parseMaxspeed(raw?: string): number | undefined {
-  if (!raw) return undefined;
-  const valStr = raw.toLowerCase().trim();
-  const num = parseFloat(valStr);
-  if (!Number.isFinite(num) || num <= 0) return undefined;
-  return valStr.includes('mph') ? Math.round(num * 1.60934) : Math.round(num);
-}
-
-const VALID_RESTRICTION_KINDS = new Set<TurnRestrictionKind>([
-  'no_right_turn',
-  'no_left_turn',
-  'no_u_turn',
-  'no_straight_on',
-  'only_right_turn',
-  'only_left_turn',
-  'only_straight_on',
-]);
-
-interface OverpassMember {
-  type: 'node' | 'way' | 'relation';
-  ref: number;
-  role: string;
-}
-
-interface OverpassElement {
-  type: 'node' | 'way' | 'relation';
-  id: number;
-  lat?: number;
-  lon?: number;
-  nodes?: number[];
-  members?: OverpassMember[];
-  tags?: Record<string, string>;
-}
-
-function parseOverpassJson(elements: OverpassElement[]): {
-  roads: RoadWay[];
-  turnRestrictions: RawTurnRestriction[];
-} {
-  const nodeMap = new Map<number, [number, number]>();
-  for (const el of elements) {
-    if (
-      el.type === 'node' &&
-      typeof el.lat === 'number' &&
-      typeof el.lon === 'number' &&
-      Number.isFinite(el.lat) &&
-      Number.isFinite(el.lon)
-    ) {
-      nodeMap.set(el.id, [el.lat, el.lon]);
-    }
-  }
-
-  const roads: RoadWay[] = [];
-  const turnRestrictions: RawTurnRestriction[] = [];
-
-  for (const el of elements) {
-    if (el.type === 'way' && el.tags?.highway && Array.isArray(el.nodes)) {
-      const highwayType = el.tags.highway;
-      if (['proposed', 'abandoned', 'construction', 'platform', 'raceway'].includes(highwayType)) {
-        continue;
-      }
-
-      const points: [number, number][] = [];
-      const nodeIds: number[] = [];
-      for (const refId of el.nodes) {
-        const coord = nodeMap.get(refId);
-        if (coord) {
-          points.push(coord);
-          nodeIds.push(refId);
-        }
-      }
-
-      if (points.length >= 2 && roads.length < MAX_WAYS) {
-        roads.push({
-          id: el.id,
-          type: highwayType,
-          points,
-          nodeIds,
-          oneway: el.tags.oneway,
-          maxspeed: parseMaxspeed(el.tags.maxspeed),
-          junction: el.tags.junction,
-          access: el.tags.access,
-          motorVehicle: el.tags.motor_vehicle,
-          bicycle: el.tags.bicycle,
-          foot: el.tags.foot,
-          bridge: el.tags.bridge === 'yes' || el.tags.bridge === 'viaduct',
-          tunnel: el.tags.tunnel === 'yes',
-          name: el.tags.name,
-        });
-      }
-      continue;
-    }
-
-    if (
-      el.type === 'relation' &&
-      el.tags?.type === 'restriction' &&
-      el.tags.restriction &&
-      Array.isArray(el.members)
-    ) {
-      const rawKind = el.tags.restriction as TurnRestrictionKind;
-      const kind: TurnRestrictionKind = VALID_RESTRICTION_KINDS.has(rawKind)
-        ? rawKind
-        : 'prohibited';
-      const fromMember = el.members.find((m) => m.role === 'from' && m.type === 'way');
-      const viaMember = el.members.find((m) => m.role === 'via' && m.type === 'node');
-      const toMember = el.members.find((m) => m.role === 'to' && m.type === 'way');
-
-      if (fromMember && viaMember && toMember) {
-        turnRestrictions.push({
-          id: el.id,
-          fromWayId: fromMember.ref,
-          viaNodeOsmId: viaMember.ref,
-          toWayId: toMember.ref,
-          kind,
-        });
-      }
-    }
-  }
-
-  return { roads, turnRestrictions };
-}
-
-async function fetchFromOverpass(
-  south: number,
-  west: number,
-  north: number,
-  east: number
-): Promise<{ roads: RoadWay[]; turnRestrictions: RawTurnRestriction[] }> {
-  const includeRestrictions = (north - south) * (east - west) <= 0.0005;
-  const fullQuery = includeRestrictions
-    ? `[out:json][timeout:18];way["highway"](${south},${west},${north},${east});out body;>;out skel qt;relation["type"="restriction"](${south},${west},${north},${east});out body;`
-    : `[out:json][timeout:18];way["highway"](${south},${west},${north},${east});out body;>;out skel qt;`;
-
-  const endpoints = overpassLoadBalancer.selectCandidateOrder();
-  const baseAgent =
-    process.env.NOMINATIM_USER_AGENT ||
-    'PathfinderSimulator/2.0 (Next.js; OpenStreetMap routing tool)';
-
-  let lastStatus = 502;
-  let lastError = 'Overpass endpoints unavailable';
-
-  for (let i = 0; i < endpoints.length; i++) {
-    const endpoint = endpoints[i];
-    await scheduleRoadSlot();
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
-
-    const reqStart = Date.now();
-    overpassLoadBalancer.markRequestStart(endpoint);
-
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': baseAgent,
-          Accept: 'application/json',
-        },
-        body: `data=${encodeURIComponent(fullQuery)}`,
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        overpassLoadBalancer.markRequestFailure(endpoint);
-        lastStatus = response.status;
-        lastError = `Overpass endpoint returned HTTP ${response.status}`;
-        if (response.status === 429 || response.status >= 500) {
-          const jitter = 150 + Math.floor(Math.random() * 200);
-          await new Promise((resolve) => setTimeout(resolve, 200 + jitter));
-          continue;
-        }
-        break;
-      }
-
-      const payload: unknown = await response.json();
-      const elements = (payload as { elements?: OverpassElement[] })?.elements;
-      if (!Array.isArray(elements)) {
-        overpassLoadBalancer.markRequestFailure(endpoint);
-        lastError = 'Invalid Overpass JSON payload';
-        continue;
-      }
-
-      overpassLoadBalancer.markRequestSuccess(endpoint, Date.now() - reqStart);
-      return parseOverpassJson(elements);
-    } catch (err: unknown) {
-      overpassLoadBalancer.markRequestFailure(endpoint);
-      const isTimeout = (err as { name?: string })?.name === 'AbortError';
-      if (isTimeout) {
-        lastStatus = 504;
-        lastError = 'Overpass mirror timed out';
-      } else {
-        lastError = err instanceof Error ? err.message : 'Overpass network failure';
-      }
-    } finally {
-      clearTimeout(timeoutId);
-    }
-  }
-
-  const error = new Error(lastError) as Error & { status?: number };
-  error.status = lastStatus;
-  throw error;
+  return NextResponse.json(
+    {
+      success: false,
+      code,
+      message,
+      error: message,
+      ...(typeof retryAfter === 'number' ? { retryAfter } : {}),
+      retryable,
+      source,
+    },
+    { status, headers }
+  );
 }
 
 export async function GET(request: NextRequest) {
-  const rateDecision = roadsRateLimiter.checkAndConsume(extractClientKey(request));
-  const rlHeaders = buildRateLimitHeaders(rateDecision);
-  if (!rateDecision.allowed) {
-    return NextResponse.json(
-      {
-        error: `Road API rate limit exceeded. Try again in ${rateDecision.retryAfterSeconds}s.`,
-      },
-      { status: 429, headers: rlHeaders }
-    );
-  }
-
+  const clientKey = extractClientKey(request);
   const { searchParams } = new URL(request.url);
 
   const south = parseFloat(searchParams.get('south') || '');
@@ -289,22 +47,58 @@ export async function GET(request: NextRequest) {
   const north = parseFloat(searchParams.get('north') || '');
   const east = parseFloat(searchParams.get('east') || '');
 
-  if (
+  const invalidNumbers =
     !Number.isFinite(south) ||
     !Number.isFinite(west) ||
     !Number.isFinite(north) ||
-    !Number.isFinite(east)
-  ) {
-    return NextResponse.json(
-      { error: 'Missing or invalid bounding box coordinates (south, west, north, east).' },
-      { status: 400, headers: rlHeaders }
+    !Number.isFinite(east);
+
+  if (invalidNumbers) {
+    const decision = roadsRateLimiter.checkAndConsume(clientKey);
+    const headers = buildRateLimitHeaders(decision);
+    if (!decision.allowed) {
+      return structuredError(
+        429,
+        'LOCAL_RATE_LIMITED',
+        `Road API rate limit exceeded. Try again in ${decision.retryAfterSeconds}s.`,
+        headers,
+        decision.retryAfterSeconds,
+        true
+      );
+    }
+    return structuredError(
+      400,
+      'INVALID_BOUNDS',
+      'Missing or invalid bounding box coordinates (south, west, north, east).',
+      headers
     );
   }
 
-  if (south < -90 || north > 90 || west < -180 || east > 180 || north <= south || east <= west) {
-    return NextResponse.json(
-      { error: 'Bounding box coordinates must satisfy -90 <= south < north <= 90 and -180 <= west < east <= 180.' },
-      { status: 400, headers: rlHeaders }
+  if (
+    south < -90 ||
+    north > 90 ||
+    west < -180 ||
+    east > 180 ||
+    north <= south ||
+    east <= west
+  ) {
+    const decision = roadsRateLimiter.checkAndConsume(clientKey);
+    const headers = buildRateLimitHeaders(decision);
+    if (!decision.allowed) {
+      return structuredError(
+        429,
+        'LOCAL_RATE_LIMITED',
+        `Road API rate limit exceeded. Try again in ${decision.retryAfterSeconds}s.`,
+        headers,
+        decision.retryAfterSeconds,
+        true
+      );
+    }
+    return structuredError(
+      400,
+      'INVALID_BOUNDS',
+      'Bounding box coordinates must satisfy -90 <= south < north <= 90 and -180 <= west < east <= 180.',
+      headers
     );
   }
 
@@ -312,75 +106,105 @@ export async function GET(request: NextRequest) {
   const lngSpan = east - west;
 
   if (latSpan <= 0.0001 || lngSpan <= 0.0001) {
-    return NextResponse.json(
-      { error: 'Bounding box is extremely tiny (<10m). Please draw a slightly larger box.' },
-      { status: 400, headers: rlHeaders }
+    return structuredError(
+      400,
+      'INVALID_BOUNDS',
+      'Bounding box is extremely tiny (<10m). Please draw a slightly larger box.'
     );
   }
 
   if (latSpan > 0.30 || lngSpan > 0.40) {
-    return NextResponse.json(
-      { error: 'Selected region exceeds max metro fetch span (~33 km × 40 km). Please narrow slightly.' },
-      { status: 400, headers: rlHeaders }
+    return structuredError(
+      400,
+      'AREA_TOO_LARGE',
+      'Selected region exceeds max metro fetch span (~33 km × 40 km). Please narrow slightly.'
     );
   }
 
-  const cacheKey = `${south.toFixed(4)},${west.toFixed(4)},${north.toFixed(4)},${east.toFixed(4)}`;
-  const cached = getCachedRoads(cacheKey);
-  if (cached) {
-    return NextResponse.json(
-      {
-        success: true,
-        cached: true,
-        count: cached.roads.length,
-        roads: cached.roads,
-        turnRestrictions: cached.turnRestrictions,
-      },
-      { headers: rlHeaders }
-    );
-  }
+  const bounds = { south, west, north, east };
 
-  let pending = inFlight.get(cacheKey);
-  if (!pending) {
-    pending = (async () => {
-      try {
-        const result = await fetchFromOverpass(south, west, north, east);
-        setBoundedRoadCache(cacheKey, result.roads, result.turnRestrictions);
-        return result;
-      } finally {
-        inFlight.delete(cacheKey);
-      }
-    })();
-    inFlight.set(cacheKey, pending);
+  // Serve valid server-cache hits WITHOUT burning the expensive upstream rate-limit budget
+  let rlHeaders: Record<string, string> = {};
+  if (!canServeFromServerCache(bounds)) {
+    const upstreamDecision = upstreamRoadsRateLimiter.checkAndConsume(clientKey);
+    const clientDecision = roadsRateLimiter.checkAndConsume(clientKey);
+    rlHeaders = buildRateLimitHeaders(
+      upstreamDecision.allowed ? clientDecision : upstreamDecision
+    );
+    if (!upstreamDecision.allowed) {
+      return structuredError(
+        429,
+        'LOCAL_RATE_LIMITED',
+        `Too many uncached road fetches right now. Retry in ${upstreamDecision.retryAfterSeconds}s or use a cached/bundled city.`,
+        rlHeaders,
+        upstreamDecision.retryAfterSeconds,
+        true
+      );
+    }
+    if (!clientDecision.allowed) {
+      return structuredError(
+        429,
+        'LOCAL_RATE_LIMITED',
+        `Road API rate limit exceeded. Try again in ${clientDecision.retryAfterSeconds}s.`,
+        rlHeaders,
+        clientDecision.retryAfterSeconds,
+        true
+      );
+    }
+  } else {
+    rlHeaders = { 'X-Cache': 'HIT' };
   }
 
   try {
-    const result = await pending;
+    const res = await resolveRoadNetworkForBounds(bounds);
+    const limitations: string[] = [];
+    if (res.payload.turnRestrictionsOmitted) {
+      limitations.push('Turn restrictions omitted for wide bounding box fetch.');
+    }
+    if (res.payload.waysTruncated) {
+      limitations.push('Road extract reached the 40,000-way cap; outer streets may be incomplete.');
+    }
+    if (res.stale) {
+      limitations.push('Served stale cached extract while Overpass mirrors recover.');
+    }
+
     return NextResponse.json(
       {
         success: true,
-        count: result.roads.length,
-        roads: result.roads,
-        turnRestrictions: result.turnRestrictions,
+        cached: res.cached,
+        stale: res.stale,
+        coveringCacheHit: res.coveringCacheHit,
+        count: res.payload.roads.length,
+        roads: res.payload.roads,
+        turnRestrictions: res.payload.turnRestrictions,
+        waysTruncated: res.payload.waysTruncated,
+        turnRestrictionsOmitted: res.payload.turnRestrictionsOmitted,
+        limitations,
+        requestId: res.requestId,
+        diagnostics: res.diagnostics,
       },
       { headers: rlHeaders }
     );
   } catch (err: unknown) {
-    const isAbort = (err as { name?: string })?.name === 'AbortError';
-    const status =
-      typeof (err as { status?: number })?.status === 'number'
-        ? (err as { status: number }).status
-        : isAbort
-        ? 504
-        : 502;
-    return NextResponse.json(
-      {
-        error:
-          status === 504 || isAbort
-            ? 'Road network request timed out on Overpass mirrors. Try a slightly smaller area or retry in a few seconds.'
-            : 'Failed to download road network from Overpass API mirrors.',
-      },
-      { status, headers: rlHeaders }
+    if (err instanceof RoadProviderError) {
+      return structuredError(
+        err.status,
+        err.code,
+        err.message,
+        rlHeaders,
+        err.retryAfter,
+        err.retryable,
+        err.source
+      );
+    }
+    return structuredError(
+      502,
+      'NETWORK_UNAVAILABLE',
+      'Failed to download road network from Overpass API mirrors.',
+      rlHeaders,
+      undefined,
+      true,
+      'overpass'
     );
   }
 }

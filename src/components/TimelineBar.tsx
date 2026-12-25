@@ -19,6 +19,8 @@ export function TimelineBar() {
   const compareElapsedTimeMs = useSimStore((s) => s.compareElapsedTimeMs);
   const isPlaying = useSimStore((s) => s.isPlaying);
   const setIsPlaying = useSimStore((s) => s.setIsPlaying);
+  const speedMultiplier = useSimStore((s) => s.speedMultiplier);
+  const setSpeedMultiplier = useSimStore((s) => s.setSpeedMultiplier);
   const skipToResult = useSimStore((s) => s.skipToResult);
   const stepPlayback = useSimStore((s) => s.stepPlayback);
 
@@ -177,10 +179,39 @@ export function TimelineBar() {
           />
         </div>
 
-        {/* Step & Time Counters */}
+        {/* Step & Time Counters + Speed Control */}
         <div className="flex items-center gap-2.5 font-mono text-xs tabular-nums text-fg-subtle shrink-0">
+          <div className="hidden md:flex items-center gap-1 bg-surface-2 px-1.5 py-0.5 rounded border border-line font-sans">
+            <label htmlFor="timeline-speed" className="text-[10px] text-fg-muted">
+              Speed:
+            </label>
+            <select
+              id="timeline-speed"
+              aria-label="Playback speed multiplier"
+              value={String(speedMultiplier)}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v === 'instant') {
+                  setSpeedMultiplier('instant');
+                  if (hasEvents) skipToResult();
+                } else {
+                  setSpeedMultiplier(Number(v));
+                }
+              }}
+              className="bg-transparent text-[11px] font-mono text-fg focus:outline-none cursor-pointer"
+            >
+              <option value="0.25">0.25x</option>
+              <option value="0.5">0.5x</option>
+              <option value="1">1x</option>
+              <option value="2">2x</option>
+              <option value="5">5x</option>
+              <option value="10">10x</option>
+              <option value="instant">Instant</option>
+            </select>
+          </div>
+
           <div className="flex items-center gap-1.5 bg-surface-2 px-2 py-0.5 rounded border border-line">
-            <span className="text-[11px] text-fg-muted font-sans">Time:</span>
+            <span className="text-[11px] text-fg-muted font-sans">Active:</span>
             <span className="text-fg font-medium">
               {(elapsedTimeMs / 1000).toFixed(1)}s
             </span>
@@ -197,25 +228,30 @@ export function TimelineBar() {
           <div className="flex items-center">
             {compareMode && compareRun ? (
               <div className="flex items-center gap-1 text-[11px]">
-                <span title="Primary algorithm steps" className="text-fg font-medium">
+                <span title="Primary recorded events" className="text-fg font-medium">
                   {Math.min(playbackIndex, primaryTotal).toLocaleString()}
                 </span>
                 <span className="text-fg-muted">/</span>
                 <span>{primaryTotal.toLocaleString()}</span>
                 <span className="text-fg-muted mx-1">|</span>
-                <span title="Compare algorithm steps" className="text-fg font-medium">
+                <span title="Compare recorded events" className="text-fg font-medium">
                   {Math.min(comparePlaybackIndex, compareTotal).toLocaleString()}
                 </span>
                 <span className="text-fg-muted">/</span>
                 <span>{compareTotal.toLocaleString()}</span>
-                <span className="ml-1 text-[11px] font-sans">roads</span>
+                <span className="ml-1 text-[11px] font-sans">events</span>
               </div>
             ) : (
-              <div>
-                <span>{currentCount.toLocaleString()}</span>
-                <span className="mx-1">/</span>
-                <span>{totalCount.toLocaleString()}</span>
-                <span className="ml-1 text-[11px] font-sans">roads</span>
+              <div className="flex items-center gap-1.5 text-[11px]">
+                <span>
+                  <strong className="text-fg">{currentCount.toLocaleString()}</strong> /{' '}
+                  {totalCount.toLocaleString()} <span className="font-sans">events</span>
+                </span>
+                {graphRun && (
+                  <span className="hidden sm:inline text-fg-muted font-sans">
+                    ({graphRun.exploredEdgeCount.toLocaleString()} unique roads)
+                  </span>
+                )}
               </div>
             )}
           </div>

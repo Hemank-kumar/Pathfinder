@@ -1,10 +1,41 @@
-import { ExplorationDirection, RecordingLevel, TravelProfile } from '@/domain/types';
+import { ExplorationDirection, ExplorationMode, RecordingLevel, TravelProfile } from '@/domain/types';
 
 export interface AlternativeRoute {
   pathNodes: Int32Array;
   pathEdges: Int32Array;
   distanceMeters: number;
   travelTimeSeconds: number;
+  totalCost?: number;
+  percentDiff?: number;
+  sharedEdgeOverlapPercent?: number;
+  selectionKind?: 'exact_k_shortest' | 'diversity_filtered';
+}
+
+export interface CandidateRouteSnapshot {
+  eventIndex: number;
+  cost: number;
+  distanceMeters: number;
+  travelTimeSeconds: number;
+  pathNodes: number[];
+  pathEdges: number[];
+  meetNode?: number;
+  isOptimalProof?: boolean;
+}
+
+export interface MeetingEventSnapshot {
+  eventIndex: number;
+  nodeId: number;
+  edgeId: number;
+  cost: number;
+  improved: boolean;
+}
+
+export interface GraphSearchOptions {
+  explorationMode?: ExplorationMode;
+  extendedExplorationPercent?: number;
+  balancedBidirectional?: boolean;
+  alternativeCount?: number;
+  diversityFilter?: boolean;
 }
 
 export interface GraphRun {
@@ -21,6 +52,8 @@ export interface GraphRun {
   pathNodes: Int32Array;     // ordered node ids of the final route (Start -> End)
   pathEdges: Int32Array;     // ordered edge ids of the final route (Start -> End)
   alternativePaths?: AlternativeRoute[];
+  alternativesRuntimeMs?: number;
+  alternativesMode?: 'exact_k_shortest' | 'diversity_filtered';
   found: boolean;
   visitedNodeCount: number;
   exploredEdgeCount: number;
@@ -32,8 +65,19 @@ export interface GraphRun {
   recordingLevel?: RecordingLevel;
   truncatedEvents?: boolean;
   explorationDirection?: ExplorationDirection;
+  explorationMode?: ExplorationMode;
+  algorithmId?: string;
   meetingNode?: number;
   meetingEdge?: number;
+  reachableNodeCount?: number;
+  reachableEdgeCount?: number;
+  networkCoveragePercent?: number;
+  forwardExploredCount?: number;
+  reverseExploredCount?: number;
+  optimalEstablishedAtEvent?: number;
+  extendedExplorationStartEvent?: number;
+  candidateRoutes?: CandidateRouteSnapshot[];
+  meetingEvents?: MeetingEventSnapshot[];
 }
 
 export type GraphCostMode = 'shortest' | 'fastest';

@@ -2,9 +2,10 @@ import { TravelProfile } from '@/domain/types';
 import {
   RoadGraph,
   getEdgeSpeedForProfile,
+  getProfileMaxSpeedMs,
   isEdgeAllowedForProfile,
 } from '@/lib/data/buildGraph';
-import { EventCollector, GraphCostMode, GraphRun } from './types';
+import { EventCollector, GraphCostMode, GraphRun, CandidateRouteSnapshot } from './types';
 
 export function nowMs(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -94,6 +95,31 @@ export function resolveEdgeCost(
     return length;
   }
   return mode === 'shortest' ? length : length / speed;
+}
+
+/**
+ * Computes the true highest travel speed (m/s) across all edges traversable under `profile`
+ * so fastest-time heuristics `h(v) = haversine(v, target) / maxSpeed` remain strictly admissible.
+ */
+export function resolveGraphMaxSpeedMs(
+  graph: RoadGraph,
+  profile: TravelProfile
+): number {
+  let maxSpeed = getProfileMaxSpeedMs(graph, profile);
+  const hasCodes =
+    graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount;
+  const hasFlags = graph.edgeFlags && graph.edgeFlags.length === graph.edgeCount;
+
+  for (let eid = 0; eid < graph.edgeCount; eid++) {
+    if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[eid], profile)) continue;
+    const spd = hasCodes
+      ? getEdgeSpeedForProfile(graph, eid, profile)
+      : graph.edgeSpeeds[eid];
+    if (Number.isFinite(spd) && spd > maxSpeed) {
+      maxSpeed = spd;
+    }
+  }
+  return Math.max(0.1, maxSpeed);
 }
 
 export function getNeighborEdgesForProfile(
@@ -328,5 +354,295 @@ export function finalizeGraphRun(
     mode,
     profile,
     explorationDirection: 'forward',
+  };
+}
+
+/**
+ * Counts all nodes and directed edges reachable from `startNode` under `profile`
+ * without violating one-way or access restrictions. Used to report accurate network
+ * coverage percentages and budget optional Deep post-optimality exploration.
+ */
+export function countReachableNetwork(
+  graph: RoadGraph,
+  startNode: number,
+  profile: TravelProfile,
+  endNode: number = -1,
+  includeReverseFromEnd: boolean = false
+): { reachableNodeCount: number; reachableEdgeCount: number } {
+  if (!graph || graph.nodeCount <= 0 || startNode < 0 || startNode >= graph.nodeCount) {
+    return { reachableNodeCount: 0, reachableEdgeCount: 0 };
+  }
+  const seenNodes = new Uint8Array(graph.nodeCount);
+  const seenEdges = new Uint8Array(graph.edgeCount);
+  const queue: number[] = [startNode];
+  seenNodes[startNode] = 1;
+  let head = 0;
+  let reachableNodeCount = 0;
+  let reachableEdgeCount = 0;
+
+  while (head < queue.length) {
+    const u = queue[head++];
+    reachableNodeCount++;
+    getNeighborEdgesForProfile(graph, u, profile, (v, eid) => {
+      if (seenEdges[eid] === 0) {
+        seenEdges[eid] = 1;
+        reachableEdgeCount++;
+      }
+      if (seenNodes[v] === 0) {
+        seenNodes[v] = 1;
+        queue.push(v);
+      }
+    });
+  }
+
+  if (includeReverseFromEnd && endNode >= 0 && endNode < graph.nodeCount) {
+    const revSeenNodes = new Uint8Array(graph.nodeCount);
+    const revQueue: number[] = [endNode];
+    revSeenNodes[endNode] = 1;
+    let rHead = 0;
+    while (rHead < revQueue.length) {
+      const u = revQueue[rHead++];
+      if (seenNodes[u] === 0) {
+        seenNodes[u] = 1;
+        reachableNodeCount++;
+      }
+      getReverseEdgesForProfile(graph, u, profile, (prev, eid) => {
+        if (seenEdges[eid] === 0) {
+          seenEdges[eid] = 1;
+          reachableEdgeCount++;
+        }
+        if (revSeenNodes[prev] === 0) {
+          revSeenNodes[prev] = 1;
+          revQueue.push(prev);
+        }
+      });
+    }
+  }
+
+  return { reachableNodeCount, reachableEdgeCount };
+}
+
+/**
+ * Verifies that every consecutive node and edge in a reconstructed route is continuous,
+ * legally traversable under `profile`, and free of prohibited turns.
+ */
+export function verifyLegalGraphPath(
+  graph: RoadGraph,
+  pathNodes: Int32Array | number[],
+  pathEdges: Int32Array | number[],
+  profile: TravelProfile = 'driving'
+): { valid: boolean; reason?: string } {
+  if (pathNodes.length === 0) {
+    return { valid: false, reason: 'Empty pathNodes' };
+  }
+  if (pathNodes.length !== pathEdges.length + 1) {
+    return {
+      valid: false,
+      reason: `Node count (${pathNodes.length}) must equal edge count + 1 (${pathEdges.length + 1})`,
+    };
+  }
+  const hasFlags = graph.edgeFlags && graph.edgeFlags.length === graph.edgeCount;
+  const checkTurns =
+    profile !== 'walking' && graph.prohibitedTurns && graph.prohibitedTurns.size > 0;
+
+  for (let i = 0; i < pathEdges.length; i++) {
+    const eid = pathEdges[i];
+    const u = pathNodes[i];
+    const v = pathNodes[i + 1];
+    if (eid < 0 || eid >= graph.edgeCount) {
+      return { valid: false, reason: `Out-of-bounds edgeId ${eid}` };
+    }
+    if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[eid], profile)) {
+      return { valid: false, reason: `Edge ${eid} disallowed for profile ${profile}` };
+    }
+    const directMatch = graph.edgeFrom[eid] === u && graph.edgeTo[eid] === v;
+    const walkingContraflowMatch =
+      profile === 'walking' &&
+      hasFlags &&
+      (graph.edgeFlags[eid] & 1) !== 0 &&
+      graph.edgeTo[eid] === u &&
+      graph.edgeFrom[eid] === v;
+    if (!directMatch && !walkingContraflowMatch) {
+      return {
+        valid: false,
+        reason: `Discontinuous edge ${eid} (${graph.edgeFrom[eid]}->${graph.edgeTo[eid]}) vs path step ${u}->${v}`,
+      };
+    }
+    if (checkTurns && i > 0) {
+      const prevEid = pathEdges[i - 1];
+      const prohibited = graph.prohibitedTurns.get(prevEid);
+      if (prohibited && prohibited.has(eid)) {
+        return {
+          valid: false,
+          reason: `Prohibited turn from edge ${prevEid} to edge ${eid}`,
+        };
+      }
+    }
+  }
+  return { valid: true };
+}
+
+/**
+ * Helper to record an additive Deep-mode extended exploration tail from frontier nodes
+ * strictly AFTER optimality has been proven, without altering the final route or cost.
+ */
+export function runExtendedPostOptimalitySweep(params: {
+  graph: RoadGraph;
+  profile: TravelProfile;
+  collector: EventCollector;
+  exploredEdges: Uint8Array;
+  visitedNodes: Uint8Array;
+  seedFrontier: number[];
+  extendedPercent: number;
+  direction?: 0 | 1;
+}): { addedVisitedNodes: number; addedExploredEdges: number } {
+  const {
+    graph,
+    profile,
+    collector,
+    exploredEdges,
+    visitedNodes,
+    seedFrontier,
+    extendedPercent,
+    direction = 0,
+  } = params;
+
+  const pct = Math.max(0, Math.min(100, extendedPercent));
+  if (pct <= 0 || seedFrontier.length === 0) {
+    return { addedVisitedNodes: 0, addedExploredEdges: 0 };
+  }
+
+  let remainingUnexplored = 0;
+  for (let i = 0; i < exploredEdges.length; i++) {
+    if (exploredEdges[i] === 0) remainingUnexplored++;
+  }
+  const budgetEdges = Math.max(1, Math.round((remainingUnexplored * pct) / 100));
+
+  const queue: number[] = [];
+  const queued = new Uint8Array(graph.nodeCount);
+  for (const s of seedFrontier) {
+    if (s >= 0 && s < graph.nodeCount && !queued[s]) {
+      queued[s] = 1;
+      queue.push(s);
+    }
+  }
+
+  let head = 0;
+  let addedVisitedNodes = 0;
+  let addedExploredEdges = 0;
+
+  while (head < queue.length && addedExploredEdges < budgetEdges) {
+    const u = queue[head++];
+    if (visitedNodes[u] === 0) {
+      visitedNodes[u] = 1;
+      addedVisitedNodes++;
+    }
+
+    const stepNeighbor = (v: number, eid: number) => {
+      if (addedExploredEdges >= budgetEdges) return;
+      if (exploredEdges[eid] === 0) {
+        exploredEdges[eid] = 1;
+        addedExploredEdges++;
+        collector.record(eid, u, v, 0, 1.0, direction);
+      }
+      if (visitedNodes[v] === 0 && queued[v] === 0) {
+        queued[v] = 1;
+        queue.push(v);
+      }
+    };
+
+    if (direction === 1) {
+      getReverseEdgesForProfile(graph, u, profile, stepNeighbor);
+    } else {
+      getNeighborEdgesForProfile(graph, u, profile, stepNeighbor);
+    }
+  }
+
+  return { addedVisitedNodes, addedExploredEdges };
+}
+
+/**
+ * Reconstructs a complete Start -> meetNode -> End candidate snapshot for Deep-mode
+ * visualization and tracks the best competing path before final termination.
+ */
+export function buildBidirectionalCandidateSnapshot(params: {
+  graph: RoadGraph;
+  startNode: number;
+  endNode: number;
+  meetNode: number;
+  parentNodeF: Int32Array;
+  parentEdgeF: Int32Array;
+  nextNodeB: Int32Array;
+  nextEdgeB: Int32Array;
+  profile: TravelProfile;
+  cost: number;
+  eventIndex: number;
+  isOptimalProof?: boolean;
+}): CandidateRouteSnapshot | null {
+  const {
+    graph,
+    startNode,
+    endNode,
+    meetNode,
+    parentNodeF,
+    parentEdgeF,
+    nextNodeB,
+    nextEdgeB,
+    profile,
+    cost,
+    eventIndex,
+    isOptimalProof,
+  } = params;
+
+  const fNodes: number[] = [];
+  const fEdges: number[] = [];
+  const seen = new Uint8Array(graph.nodeCount);
+
+  let curr = meetNode;
+  while (curr !== startNode && curr !== -1 && !seen[curr]) {
+    seen[curr] = 1;
+    fNodes.push(curr);
+    if (parentEdgeF[curr] !== -1) fEdges.push(parentEdgeF[curr]);
+    curr = parentNodeF[curr];
+  }
+  if (curr !== startNode) return null;
+  fNodes.push(startNode);
+  fNodes.reverse();
+  fEdges.reverse();
+
+  curr = meetNode;
+  let guard = 0;
+  while (curr !== endNode && curr !== -1 && guard <= graph.nodeCount) {
+    guard++;
+    const eid = nextEdgeB[curr];
+    const nxt = nextNodeB[curr];
+    if (eid === -1 || nxt === -1) break;
+    fEdges.push(eid);
+    fNodes.push(nxt);
+    curr = nxt;
+  }
+  if (curr !== endNode) return null;
+
+  let distanceMeters = 0;
+  let travelTimeSeconds = 0;
+  for (const eid of fEdges) {
+    const len = graph.edgeLengths[eid];
+    const spd =
+      graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
+        ? getEdgeSpeedForProfile(graph, eid, profile)
+        : graph.edgeSpeeds[eid];
+    distanceMeters += len;
+    travelTimeSeconds += len / Math.max(0.1, spd);
+  }
+
+  return {
+    eventIndex,
+    cost,
+    distanceMeters,
+    travelTimeSeconds,
+    pathNodes: fNodes,
+    pathEdges: fEdges,
+    meetNode,
+    isOptimalProof,
   };
 }
