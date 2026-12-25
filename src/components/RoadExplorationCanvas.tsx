@@ -14,6 +14,10 @@ import {
   drawJunctionPulse,
   drawNodeMarker,
 } from '@/lib/viz/explorationRenderer';
+import {
+  computeEdgeExplorationStates,
+  resolveEdgeRenderCategory,
+} from '@/domain/routing/edgeExplorationState';
 import { drawRoadFinalPath } from '@/lib/viz/drawFinalPath';
 import { GraphRun } from '@/lib/algorithms/graphVersions';
 import { ReplayCheckpointManager } from '@/rendering/replay/checkpointManager';
@@ -27,12 +31,18 @@ interface RoadExplorationCanvasProps {
 interface JunctionPulse {
   nodeId: number;
   startedAt: number;
+  isReverse?: boolean;
 }
 
 const FRONTIER_WINDOW = 50;
 const FRONTIER_REVEAL_MS = 160;
 const PULSE_DURATION_MS = 600;
 const MAX_ACTIVE_PULSES = 160;
+
+const REVERSE_VISITED_COLOR = '#8b5cf6'; // Violet explored edges from End
+const REVERSE_FRONTIER_COLOR = '#d946ef'; // Magenta active frontier from End
+const BLENDED_BRIDGE_COLOR = '#06b6d4'; // Cyan edges reached from both sides
+const MEETING_HIGHLIGHT_COLOR = '#22d3ee'; // Bright cyan highlight for meeting edge/node
 
 export function RoadExplorationCanvas({
   customRun,
@@ -75,6 +85,7 @@ export function RoadExplorationCanvas({
   const darkMode = useSimStore((s) => s.darkMode);
   const colorBlindPalette = useSimStore((s) => s.colorBlindPalette);
   const showFinalPath = useSimStore((s) => s.showFinalPath);
+  const explorationDirection = useSimStore((s) => s.explorationDirection);
 
   // Internal projection and render tracking (refs avoid listener rebinds at 60 Hz)
   const projectedRef = useRef<ProjectedGeometry | null>(null);
@@ -196,13 +207,19 @@ export function RoadExplorationCanvas({
         const pt = map.latLngToContainerPoint(
           L.latLng(roadGraph.nodeLats[endNodeId], roadGraph.nodeLngs[endNodeId])
         );
+        if ((run?.explorationDirection ?? explorationDirection) === 'reverse') {
+          drawJunctionPulse(ctx, pt.x, pt.y, 11, 0.9, REVERSE_FRONTIER_COLOR, dpr);
+        }
         drawNodeMarker(ctx, pt.x, pt.y, colors.end, colors.surface, 7, dpr);
       } else if (endCoord) {
         const pt = map.latLngToContainerPoint(L.latLng(endCoord.lat, endCoord.lng));
+        if ((run?.explorationDirection ?? explorationDirection) === 'reverse') {
+          drawJunctionPulse(ctx, pt.x, pt.y, 11, 0.9, REVERSE_FRONTIER_COLOR, dpr);
+        }
         drawNodeMarker(ctx, pt.x, pt.y, colors.end, colors.surface, 7, dpr);
       }
     },
-    [roadGraph, map, startNodeId, endNodeId, startCoord, endCoord]
+    [roadGraph, map, startNodeId, endNodeId, startCoord, endCoord, run, explorationDirection]
   );
 
   // Full canvas redraw up to a specific event index (checkpoints capture ONLY complete edges)
@@ -239,44 +256,62 @@ export function RoadExplorationCanvas({
       // Restore nearest checkpoint strictly at or before settled frontierStart (never partial edges)
       const nearestCp = run && frontierStart > 0 ? cpMgr?.findNearestBefore(frontierStart) : null;
 
+      const paintSettledSlice = (startIdx: number, endIdx: number) => {
+        if (!run || endIdx <= startIdx) return;
+        const dirs = run.directions;
+        if (!dirs) {
+          const fallbackColor =
+            run.explorationDirection === 'reverse' ? REVERSE_VISITED_COLOR : colors.visited;
+          drawBatchedEdges(ctx, run.edgeIds, startIdx, endIdx, projected, fallbackColor, 1.8, dpr, viewport);
+          return;
+        }
+        const fwdSlice: number[] = [];
+        const revSlice: number[] = [];
+        for (let i = startIdx; i < endIdx; i++) {
+          if (dirs[i] === 1) revSlice.push(run.edgeIds[i]);
+          else fwdSlice.push(run.edgeIds[i]);
+        }
+        if (fwdSlice.length > 0) {
+          drawBatchedEdges(ctx, fwdSlice, 0, fwdSlice.length, projected, colors.visited, 1.8, dpr, viewport);
+        }
+        if (revSlice.length > 0) {
+          drawBatchedEdges(ctx, revSlice, 0, revSlice.length, projected, REVERSE_VISITED_COLOR, 1.8, dpr, viewport);
+        }
+      };
+
       if (nearestCp) {
         ctx.drawImage(nearestCp.canvas, 0, 0);
-        if (frontierStart > nearestCp.index) {
-          drawBatchedEdges(
-            ctx,
-            run!.edgeIds,
-            nearestCp.index,
-            frontierStart,
-            projected,
-            colors.visited,
-            1.8,
-            dpr,
-            viewport
-          );
-        }
+        paintSettledSlice(nearestCp.index, frontierStart);
       } else {
         drawBaseRoadNetwork(ctx, roadGraph, projected, colors.road, dpr, viewport, zoom);
-        if (run && frontierStart > 0) {
-          drawBatchedEdges(
-            ctx,
-            run.edgeIds,
-            0,
-            frontierStart,
-            projected,
-            colors.visited,
-            1.8,
-            dpr,
-            viewport
-          );
-        }
+        paintSettledSlice(0, frontierStart);
       }
 
-      // Capture checkpoint ONLY on clean settled canvas state (before partial frontier & pulses)
+      // Capture checkpoint ONLY on clean settled canvas state (before partials, blends & pulses)
       if (run && !isAtEnd && frontierStart > 0) {
         cpMgr?.maybeCapture(canvas, frontierStart);
       }
 
-      // Draw active frontier window with progressive polyline interpolation
+      // Per-edge directional state overlay for dual-explored & meeting edges
+      if (run && count > 0) {
+        const edgeStates = computeEdgeExplorationStates(run, count, FRONTIER_WINDOW, false);
+        const meetEdgeId = run.meetingEdge ?? -1;
+        const blendedEdges: number[] = [];
+        const meetingEdges: number[] = [];
+        edgeStates.forEach((st, eid) => {
+          const cat = resolveEdgeRenderCategory(eid, st, meetEdgeId);
+          if (cat === 'meeting') meetingEdges.push(eid);
+          else if (cat === 'blended') blendedEdges.push(eid);
+        });
+        if (blendedEdges.length > 0) {
+          drawBatchedEdges(ctx, blendedEdges, 0, blendedEdges.length, projected, BLENDED_BRIDGE_COLOR, 2.2, dpr, viewport);
+        }
+        if (meetingEdges.length > 0) {
+          drawBatchedEdges(ctx, meetingEdges, 0, meetingEdges.length, projected, MEETING_HIGHLIGHT_COLOR, 3.4, dpr, viewport);
+        }
+      }
+
+      // Draw active frontier window with progressive polyline interpolation & directional colors
       let hasActivePartials = false;
       if (run && !isAtEnd && count > frontierStart) {
         for (let idx = frontierStart; idx < count; idx++) {
@@ -298,21 +333,24 @@ export function RoadExplorationCanvas({
 
           const effectiveFrac = Math.min(1.0, Math.max(0.08, baseFrac * animFrac));
           const fromNode = run.fromNodes[idx];
-          const reverse =
+          const reverseGeom =
             fromNode >= 0 &&
             roadGraph.edgeFrom[eid] !== fromNode &&
             roadGraph.edgeTo[eid] === fromNode;
+          const isReverseDir = run.directions
+            ? run.directions[idx] === 1
+            : run.explorationDirection === 'reverse';
 
           drawPartialProjectedEdge(
             ctx,
             eid,
             effectiveFrac,
             projected,
-            colors.frontier,
+            isReverseDir ? REVERSE_FRONTIER_COLOR : colors.frontier,
             2.5,
             dpr,
             viewport,
-            reverse
+            reverseGeom
           );
         }
       }
@@ -331,12 +369,36 @@ export function RoadExplorationCanvas({
             const pt = map.latLngToContainerPoint(
               L.latLng(roadGraph.nodeLats[pulse.nodeId], roadGraph.nodeLngs[pulse.nodeId])
             );
-            drawJunctionPulse(ctx, pt.x, pt.y, radius, alpha, colors.frontier, dpr);
+            drawJunctionPulse(
+              ctx,
+              pt.x,
+              pt.y,
+              radius,
+              alpha,
+              pulse.isReverse ? REVERSE_FRONTIER_COLOR : colors.frontier,
+              dpr
+            );
             surviving.push(pulse);
             hasActivePulses = true;
           }
         }
         activePulsesRef.current = surviving;
+      }
+
+      // Highlight meeting intersection node when bidirectional waves meet
+      if (
+        run &&
+        run.explorationDirection === 'bidirectional' &&
+        run.meetingNode !== undefined &&
+        run.meetingNode >= 0 &&
+        run.meetingNode < roadGraph.nodeCount &&
+        isAtEnd
+      ) {
+        const mPt = map.latLngToContainerPoint(
+          L.latLng(roadGraph.nodeLats[run.meetingNode], roadGraph.nodeLngs[run.meetingNode])
+        );
+        drawJunctionPulse(ctx, mPt.x, mPt.y, 12, 0.95, MEETING_HIGHLIGHT_COLOR, dpr);
+        drawJunctionPulse(ctx, mPt.x, mPt.y, 7, 0.95, colors.frontier, dpr);
       }
 
       // Final path overlay (skipped gracefully when pathEdges is empty, e.g. Full Network Sweep)
@@ -481,7 +543,10 @@ export function RoadExplorationCanvas({
           !seenPulseNodesRef.current.has(fromNode)
         ) {
           seenPulseNodesRef.current.add(fromNode);
-          activePulsesRef.current.push({ nodeId: fromNode, startedAt: now });
+          const isReversePulse = run.directions
+            ? run.directions[i] === 1
+            : run.explorationDirection === 'reverse';
+          activePulsesRef.current.push({ nodeId: fromNode, startedAt: now, isReverse: isReversePulse });
           if (activePulsesRef.current.length > MAX_ACTIVE_PULSES) {
             activePulsesRef.current.shift();
           }

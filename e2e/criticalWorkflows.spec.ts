@@ -301,4 +301,69 @@ test.describe('Pathfinder 2.0 Critical Browser Workflows', () => {
     await expect(page.getByText('Exploration feed')).toBeVisible({ timeout: 10_000 });
     await expect(page.getByText(/Path found/i)).toBeVisible({ timeout: 10_000 });
   });
+
+  test('Exploration Direction supports Forward, Reverse, Bidirectional modes and disables unsupported algorithms', async ({ page }) => {
+    await mockExternalAPIs(page);
+    await page.route('**/api/roads**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          cached: true,
+          count: 2,
+          roads: [
+            {
+              id: 9101,
+              type: 'primary',
+              name: 'Rue Forward Ave',
+              points: [
+                [48.854, 2.346],
+                [48.856, 2.352],
+              ],
+              nodeIds: [1, 2],
+            },
+            {
+              id: 9102,
+              type: 'secondary',
+              name: 'Rue Reverse Blvd',
+              points: [
+                [48.856, 2.352],
+                [48.858, 2.358],
+              ],
+              nodeIds: [2, 3],
+            },
+          ],
+          turnRestrictions: [],
+        }),
+      });
+    });
+
+    await page.goto('/');
+    await page.getByRole('button', { name: /Explore map directly/i }).click();
+    await page.getByRole('button', { name: /Use map view/i }).click();
+    await expect(page.getByText('Area ready')).toBeVisible({ timeout: 10_000 });
+
+    const mapContainer = page.locator('.leaflet-container').first();
+    const box = (await mapContainer.boundingBox())!;
+    await page.mouse.click(box.x + box.width * 0.42, box.y + box.height * 0.50);
+    await page.mouse.click(box.x + box.width * 0.58, box.y + box.height * 0.52);
+
+    // 1. Switch to Reverse -> run -> shows Searching from End badge and <- entries
+    await page.getByRole('radio', { name: 'Reverse' }).click();
+    await page.getByRole('button', { name: /Run road exploration/i }).click();
+    await expect(page.getByText('Searching from End')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText('←').first()).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByRole('button', { name: /Run road exploration/i })).toBeEnabled({ timeout: 10_000 });
+
+    // 2. Switch to Bidirectional -> run -> shows split progress & Frontiers met announcement
+    await page.getByRole('radio', { name: 'Bi-Dir' }).click();
+    await page.getByRole('button', { name: /Run road exploration/i }).click();
+    await expect(page.getByText(/Frontiers met — path found/i)).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText(/Rev ←/i)).toBeVisible();
+
+    // 3. Switch algorithm to DFS -> Bidirectional button becomes disabled with reason
+    await page.getByLabel('Search algorithm').selectOption('dfs');
+    await expect(page.getByRole('radio', { name: 'Bi-Dir' })).toBeDisabled();
+  });
 });

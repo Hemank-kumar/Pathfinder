@@ -30,6 +30,7 @@ export function createEmptyGraphRun(
     runtimeMs,
     mode,
     profile,
+    explorationDirection: 'forward',
   };
 }
 
@@ -54,6 +55,7 @@ export function createTrivialGraphRun(
     runtimeMs: nowMs() - startTime,
     mode,
     profile,
+    explorationDirection: 'forward',
   };
 }
 
@@ -142,6 +144,104 @@ export function getNeighborEdgesForProfile(
   }
 }
 
+/**
+ * Iterates incoming edges (prevNode -> u) allowed for `profile` using reverse CSR adjacency.
+ * Supports reverse-direction searches (End -> Start) on directed graphs without violating one-way streets.
+ */
+export function getReverseEdgesForProfile(
+  graph: RoadGraph,
+  u: number,
+  profile: TravelProfile,
+  visitPredecessor: (prevNode: number, edgeId: number, length: number, speed: number) => void
+): void {
+  const hasFlags = graph.edgeFlags && graph.edgeFlags.length === graph.edgeCount;
+
+  if (graph.revOffsets && graph.revOffsets.length === graph.nodeCount + 1) {
+    const rStart = graph.revOffsets[u];
+    const rEnd = graph.revOffsets[u + 1];
+    for (let i = rStart; i < rEnd; i++) {
+      const edgeId = graph.revEdgeIds[i];
+      if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[edgeId], profile)) {
+        continue;
+      }
+      const speed =
+        graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
+          ? getEdgeSpeedForProfile(graph, edgeId, profile)
+          : graph.edgeSpeeds[edgeId];
+      visitPredecessor(graph.revSources[i], edgeId, graph.edgeLengths[edgeId], speed);
+    }
+  }
+
+  // Walking can traverse non-motorway one-way streets in contraflow
+  if (profile === 'walking') {
+    const fStart = graph.offsets[u];
+    const fEnd = graph.offsets[u + 1];
+    for (let i = fStart; i < fEnd; i++) {
+      const edgeId = graph.edgeIds[i];
+      if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[edgeId], 'walking')) continue;
+      if (hasFlags && (graph.edgeFlags[edgeId] & 1) === 0) continue;
+      const speed =
+        graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
+          ? getEdgeSpeedForProfile(graph, edgeId, 'walking')
+          : graph.edgeSpeeds[edgeId];
+      visitPredecessor(graph.targets[i], edgeId, graph.lengths[i], speed);
+    }
+  }
+}
+
+/**
+ * Reconstructs path in exact Start -> End orientation from forward next-pointers
+ * populated during a reverse search originating at endNode.
+ */
+export function reconstructForwardFromNextEdges(
+  graph: RoadGraph,
+  startNode: number,
+  endNode: number,
+  nextNode: Int32Array,
+  nextEdge: Int32Array,
+  profile: TravelProfile = 'driving'
+): {
+  pathNodes: Int32Array;
+  pathEdges: Int32Array;
+  distanceMeters: number;
+  travelTimeSeconds: number;
+} {
+  const nodes: number[] = [startNode];
+  const edges: number[] = [];
+  let distanceMeters = 0;
+  let travelTimeSeconds = 0;
+
+  let curr = startNode;
+  let guard = 0;
+  while (curr !== endNode && curr !== -1 && guard <= graph.nodeCount) {
+    guard++;
+    const e = nextEdge[curr];
+    const nxt = nextNode[curr];
+    if (e === -1 || nxt === -1) break;
+    edges.push(e);
+    nodes.push(nxt);
+    const len = graph.edgeLengths[e];
+    const spd =
+      graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
+        ? getEdgeSpeedForProfile(graph, e, profile)
+        : graph.edgeSpeeds[e];
+    if (Number.isFinite(len) && len >= 0) {
+      distanceMeters += len;
+      if (Number.isFinite(spd) && spd > 0) {
+        travelTimeSeconds += len / spd;
+      }
+    }
+    curr = nxt;
+  }
+
+  return {
+    pathNodes: new Int32Array(nodes),
+    pathEdges: new Int32Array(edges),
+    distanceMeters,
+    travelTimeSeconds,
+  };
+}
+
 export function reconstructGraphPath(
   graph: RoadGraph,
   startNode: number,
@@ -227,5 +327,6 @@ export function finalizeGraphRun(
     runtimeMs: nowMs() - startTime,
     mode,
     profile,
+    explorationDirection: 'forward',
   };
 }

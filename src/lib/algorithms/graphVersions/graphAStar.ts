@@ -63,8 +63,9 @@ function runTurnAwareAStar(
     if (cost < gEdge[e]) {
       gEdge[e] = cost;
       const h = computeHeuristic(v);
-      pq.push(e, cost + h, h);
-      collector.record(e, startNode, v, 1);
+      const f = cost + h;
+      pq.push(e, f, h);
+      collector.record(e, startNode, v, 1, 1.0, 0, cost, f);
       if (exploredEdges[e] === 0) {
         exploredEdges[e] = 1;
         exploredEdgeCount++;
@@ -86,7 +87,8 @@ function runTurnAwareAStar(
       visitedNodes[u] = 1;
       visitedNodeCount++;
     }
-    collector.record(e, fromU, u, 0);
+    const hSettled = computeHeuristic(u);
+    collector.record(e, fromU, u, 0, 1.0, 0, gEdge[e], gEdge[e] + hSettled);
 
     if (u === endNode) {
       goalEdge = e;
@@ -112,8 +114,9 @@ function runTurnAwareAStar(
         gEdge[nextEdge] = tentativeG;
         parentEdgeState[nextEdge] = e;
         const h = computeHeuristic(v);
-        pq.push(nextEdge, tentativeG + h, h);
-        collector.record(nextEdge, u, v, 1);
+        const f = tentativeG + h;
+        pq.push(nextEdge, f, h);
+        collector.record(nextEdge, u, v, 1, 1.0, 0, tentativeG, f);
         if (exploredEdges[nextEdge] === 0) {
           exploredEdges[nextEdge] = 1;
           exploredEdgeCount++;
@@ -173,6 +176,7 @@ function runTurnAwareAStar(
     runtimeMs: nowMs() - startTime,
     mode,
     profile,
+    explorationDirection: 'forward',
   };
 }
 
@@ -272,7 +276,8 @@ export function runGraphAStar(
     visitedNodeCount++;
 
     if (parentEdge[u] !== -1) {
-      collector.record(parentEdge[u], parentNode[u], u, 0 /* settled */);
+      const hs = computeHeuristic(u);
+      collector.record(parentEdge[u], parentNode[u], u, 0 /* settled */, 1.0, 0, gScore[u], gScore[u] + hs);
     }
 
     if (u === endNode) {
@@ -291,9 +296,10 @@ export function runGraphAStar(
         parentNode[v] = u;
         parentEdge[v] = edgeId;
         const h = computeHeuristic(v);
-        pq.push(v, tentativeG + h, h);
+        const f = tentativeG + h;
+        pq.push(v, f, h);
 
-        collector.record(edgeId, u, v, 1 /* frontier */);
+        collector.record(edgeId, u, v, 1 /* frontier */, 1.0, 0, tentativeG, f);
         if (exploredEdges[edgeId] === 0) {
           exploredEdges[edgeId] = 1;
           exploredEdgeCount++;

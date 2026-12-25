@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import {
+  ExplorationDirection,
   JobLifecycleState,
   LatLng,
   MapBounds,
@@ -8,6 +9,7 @@ import {
   RoadWay,
   TravelProfile,
 } from '@/domain/types';
+import { isDirectionSupported } from '@/domain/routing/directionSupport';
 import { AlgorithmId, AlgorithmOptions, Point, Step } from '@/lib/algorithms/types';
 import { GridMatrixData } from '@/lib/data/rasterize';
 import { createBBoxFromCenter } from '@/lib/data/geo';
@@ -165,6 +167,9 @@ interface SimState {
   fullSweepVariant: 'full_bfs' | 'full_dfs';
   setFullSweepVariant: (variant: 'full_bfs' | 'full_dfs') => void;
   sweepAutoCompactNote: string | null;
+  explorationDirection: ExplorationDirection;
+  setExplorationDirection: (dir: ExplorationDirection) => void;
+  restoreDirectionPreference: () => void;
 
   // Compare mode
   compareMode: boolean;
@@ -1103,7 +1108,7 @@ export const useSimStore = create<SimState>((set, get) => ({
     return null;
   },
 
-  algorithm: 'bidirectional_dijkstra',
+  algorithm: 'astar',
   algorithmOptions: {
     allowDiagonal: true,
     heuristic: 'euclidean',
@@ -1127,6 +1132,28 @@ export const useSimStore = create<SimState>((set, get) => ({
   fullSweepMode: false,
   fullSweepVariant: 'full_bfs',
   sweepAutoCompactNote: null,
+  explorationDirection: 'forward',
+  setExplorationDirection: (explorationDirection) => {
+    set({ explorationDirection });
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('pathfinder_exploration_direction_v2', explorationDirection);
+      } catch {
+        // ignore storage quota
+      }
+    }
+  },
+  restoreDirectionPreference: () => {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      const saved = localStorage.getItem('pathfinder_exploration_direction_v2');
+      if (saved === 'forward' || saved === 'reverse' || saved === 'bidirectional') {
+        set({ explorationDirection: saved });
+      }
+    } catch {
+      // ignore storage read failure
+    }
+  },
   setFullSweepMode: (enabled) => {
     const { roadGraph, recordingLevel } = get();
     if (
@@ -1197,6 +1224,7 @@ export const useSimStore = create<SimState>((set, get) => ({
       algorithm,
       fullSweepMode,
       fullSweepVariant,
+      explorationDirection,
       costMode,
       travelProfile,
       recordingLevel,
@@ -1232,7 +1260,25 @@ export const useSimStore = create<SimState>((set, get) => ({
         algorithm === 'bidirectional_dijkstra' ||
         algorithm === 'weighted_astar'
       ? algorithm
-      : 'bidirectional_dijkstra';
+      : 'astar';
+
+    const effectiveDirection: ExplorationDirection = fullSweepMode
+      ? 'forward'
+      : primaryAlgo === 'bidirectional_astar' ||
+        primaryAlgo === 'bidirectional_dijkstra' ||
+        primaryAlgo === 'bidirectional_bfs'
+      ? 'bidirectional'
+      : explorationDirection;
+
+    const dirSupport = isDirectionSupported(primaryAlgo, effectiveDirection, fullSweepMode);
+    if (!dirSupport.supported) {
+      set({
+        errorMessage:
+          dirSupport.reason ||
+          `Algorithm "${primaryAlgo}" does not support ${effectiveDirection} exploration.`,
+      });
+      return;
+    }
 
     // Synchronous path when Worker API is unavailable (e.g. Node unit tests)
     if (typeof Worker === 'undefined') {
@@ -1253,7 +1299,8 @@ export const useSimStore = create<SimState>((set, get) => ({
         effectiveEnd,
         costMode,
         travelProfile,
-        recordingLevel
+        recordingLevel,
+        effectiveDirection
       );
       const compRun =
         !fullSweepMode && compareMode
@@ -1264,7 +1311,10 @@ export const useSimStore = create<SimState>((set, get) => ({
               effectiveEnd,
               costMode,
               travelProfile,
-              recordingLevel
+              recordingLevel,
+              isDirectionSupported(compareAlgorithm, effectiveDirection, false).supported
+                ? effectiveDirection
+                : 'forward'
             )
           : null;
       set(applyGraphSearchResults(run, compRun, isAutoSpeed, eventsPerFrame));
@@ -1371,12 +1421,20 @@ export const useSimStore = create<SimState>((set, get) => ({
           effectiveRecordingLevel,
           (reqId) => {
             activeWorkerRequestId = reqId;
-          }
+          },
+          effectiveDirection
         );
         if (searchSeq !== latestSearchSeq) return;
 
         let compRun: GraphRun | null = null;
         if (!fullSweepMode && compareMode) {
+          const compDir: ExplorationDirection = isDirectionSupported(
+            compareAlgorithm,
+            effectiveDirection,
+            false
+          ).supported
+            ? effectiveDirection
+            : 'forward';
           compRun = await computeWorkerClient.runGraphSearch(
             graphKey,
             readyState.roadGraph,
@@ -1388,7 +1446,8 @@ export const useSimStore = create<SimState>((set, get) => ({
             effectiveRecordingLevel,
             (reqId) => {
               activeWorkerRequestId = reqId;
-            }
+            },
+            compDir
           );
           if (searchSeq !== latestSearchSeq) return;
         }

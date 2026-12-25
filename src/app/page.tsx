@@ -34,9 +34,11 @@ export default function SimulatorPage() {
   const toastMessage = useSimStore((s) => s.toastMessage);
   const setToastMessage = useSimStore((s) => s.setToastMessage);
 
-  // Restore last persisted road box/extract from IndexedDB cache on mount
+  // Restore persisted direction preference and last road box/extract on mount
   useEffect(() => {
-    void useSimStore.getState().restoreLastBoxFromCache();
+    const store = useSimStore.getState();
+    store.restoreDirectionPreference();
+    void store.restoreLastBoxFromCache();
   }, []);
 
   // Keyboard shortcuts for drawing box (B), running/replaying (R), playback (Space/Arrows), and cancel (Esc)

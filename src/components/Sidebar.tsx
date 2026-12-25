@@ -1,10 +1,12 @@
 'use client';
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useSimStore } from '@/store/useSimStore';
-import { RecordingLevel, TravelProfile } from '@/domain/types';
+import { ExplorationDirection, RecordingLevel, TravelProfile } from '@/domain/types';
 import { getAlgorithmCapability } from '@/domain/routing/registry';
+import { getDirectionSupport } from '@/domain/routing/directionSupport';
+import { computeDirectionalProgress } from '@/domain/routing/edgeExplorationState';
 import {
   evaluatePostBoxLoad,
   isCoordInsideBounds,
@@ -54,6 +56,8 @@ export function Sidebar() {
   const fullSweepVariant = useSimStore((s) => s.fullSweepVariant);
   const setFullSweepVariant = useSimStore((s) => s.setFullSweepVariant);
   const sweepAutoCompactNote = useSimStore((s) => s.sweepAutoCompactNote);
+  const explorationDirection = useSimStore((s) => s.explorationDirection);
+  const setExplorationDirection = useSimStore((s) => s.setExplorationDirection);
   const recordingLevel = useSimStore((s) => s.recordingLevel);
   const setRecordingLevel = useSimStore((s) => s.setRecordingLevel);
   const jobLifecycle = useSimStore((s) => s.jobLifecycle);
@@ -173,7 +177,19 @@ export function Sidebar() {
     runGraphSearch();
   };
 
+  const [pausedFeedIdx, setPausedFeedIdx] = useState<number | null>(null);
+
   const isBusy = status === 'loading_roads' || status === 'rasterizing';
+
+  const effectiveAlgoId = fullSweepMode ? fullSweepVariant : algorithm;
+  const dirSupport = getDirectionSupport(effectiveAlgoId, fullSweepMode);
+  const effectiveDirection: ExplorationDirection =
+    effectiveAlgoId === 'bidirectional_astar' ||
+    effectiveAlgoId === 'bidirectional_dijkstra' ||
+    effectiveAlgoId === 'bidirectional_bfs'
+      ? 'bidirectional'
+      : explorationDirection;
+  const isCurrentDirectionSupported = dirSupport[effectiveDirection];
 
   const hasOutsideEndpoint =
     Boolean(bounds) &&
@@ -184,6 +200,9 @@ export function Sidebar() {
     if (isBusy) return loadStageDetail || 'Fetching and building road graph…';
     if (jobLifecycle === 'computing') return 'Computing path in Web Worker…';
     if (status === 'running') return 'Simulation playback running…';
+    if (!isCurrentDirectionSupported) {
+      return dirSupport.reasons[effectiveDirection] || 'Selected exploration direction is unsupported for this algorithm.';
+    }
     if (!startCoord) return 'Place a Start point on the map to run.';
     if (!fullSweepMode && !endCoord) return 'Place a Destination point on the map to run.';
     if (bounds && hasOutsideEndpoint) {
@@ -195,7 +214,10 @@ export function Sidebar() {
   const explorationFeed = useMemo(() => {
     if (!roadGraph || !graphRun || graphRun.edgeIds.length === 0) return null;
     const totalEvents = graphRun.edgeIds.length;
-    const activeCount = Math.min(playbackIndex, totalEvents);
+    const activeCount =
+      pausedFeedIdx !== null
+        ? Math.min(pausedFeedIdx, totalEvents)
+        : Math.min(playbackIndex, totalEvents);
     const totalGraphEdges = Math.max(1, roadGraph.edgeCount);
     const pctGraph = Math.min(
       100,
@@ -204,38 +226,61 @@ export function Sidebar() {
     const openFrontierSize =
       status === 'completed' || activeCount >= totalEvents ? 0 : Math.min(50, activeCount);
 
+    const dirs = graphRun.directions;
+    const gCosts = graphRun.gCosts;
+    const fCosts = graphRun.fCosts;
+    const fallbackReverse = graphRun.explorationDirection === 'reverse';
+
     const recentItems: Array<{
       eventIdx: number;
       edgeId: number;
       name: string;
       highway: string;
       lengthMeters: number;
+      isReverse: boolean;
+      gCost: number;
+      fCost: number;
     }> = [];
-    const seenEdgeIds = new Set<number>();
-    for (let i = activeCount - 1; i >= 0 && recentItems.length < 5; i--) {
+
+    for (let i = activeCount - 1; i >= 0 && recentItems.length < 50; i--) {
       const eid = graphRun.edgeIds[i];
-      if (eid < 0 || eid >= roadGraph.edgeCount || seenEdgeIds.has(eid)) continue;
-      seenEdgeIds.add(eid);
+      if (eid < 0 || eid >= roadGraph.edgeCount) continue;
       const hwCode = roadGraph.edgeHighwayCodes?.[eid] ?? 20;
       const hwName = HIGHWAY_TYPES[hwCode] ?? 'road';
+      const isRev = dirs ? dirs[i] === 1 : fallbackReverse;
       recentItems.push({
         eventIdx: i,
         edgeId: eid,
         name: roadGraph.edgeNames?.[eid]?.trim() || 'Unnamed street',
         highway: hwName.replace(/_/g, ' '),
         lengthMeters: Math.round(roadGraph.edgeLengths[eid] ?? 0),
+        isReverse: isRev,
+        gCost: gCosts ? gCosts[i] : 0,
+        fCost: fCosts ? fCosts[i] : 0,
       });
     }
+
+    const dirProgress = computeDirectionalProgress(graphRun, activeCount);
+    const activeDirection = graphRun.explorationDirection ?? 'forward';
+    const metInMiddle =
+      activeDirection === 'bidirectional' &&
+      graphRun.found &&
+      graphRun.meetingNode !== undefined &&
+      graphRun.meetingNode >= 0 &&
+      activeCount >= totalEvents;
 
     return {
       activeCount,
       totalEvents,
       pctGraph,
       openFrontierSize,
+      activeDirection,
+      dirProgress,
+      metInMiddle,
       headItem: recentItems[0] ?? null,
       recentItems,
     };
-  }, [roadGraph, graphRun, playbackIndex, status]);
+  }, [roadGraph, graphRun, playbackIndex, pausedFeedIdx, status]);
 
   const turnInstructions = useMemo(() => {
     if (!roadGraph || !finalPath || finalPath.kind !== 'road' || !graphRun?.found || finalPath.pathEdges.length === 0) {
@@ -532,18 +577,65 @@ export function Sidebar() {
                 value={algorithm}
                 onChange={(e) => setAlgorithm(e.target.value as AlgorithmId)}
                 options={[
-                  { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra (All Streets Start + End)' },
-                  { value: 'bidirectional_bfs', label: 'Bidirectional BFS (All Streets Unweighted)' },
-                  { value: 'bidirectional_astar', label: 'Bidirectional A* (Directed Start + End)' },
-                  { value: 'dijkstra', label: "Dijkstra's Algorithm (Full Flood from Start)" },
                   { value: 'astar', label: 'A* Search (Heuristic Directed)' },
+                  { value: 'dijkstra', label: "Dijkstra's Algorithm (Uniform Cost)" },
+                  { value: 'bfs', label: 'Breadth-First Search (Unweighted)' },
                   { value: 'weighted_astar', label: 'Weighted A* (Bounded 1.5x)' },
-                  { value: 'greedy', label: 'Greedy Best-First (Narrow)' },
-                  { value: 'bfs', label: 'Breadth-First Search (BFS)' },
-                  { value: 'dfs', label: 'Depth-First Search (DFS - Wandering)' },
+                  { value: 'greedy', label: 'Greedy Best-First' },
+                  { value: 'dfs', label: 'Depth-First Search (DFS)' },
+                  { value: 'bidirectional_astar', label: 'Bidirectional A* (Start ⇄ End)' },
+                  { value: 'bidirectional_dijkstra', label: 'Bidirectional Dijkstra (Start ⇄ End)' },
+                  { value: 'bidirectional_bfs', label: 'Bidirectional BFS (Start ⇄ End)' },
                 ]}
               />
             )}
+
+            {/* Exploration Direction (Task 1) */}
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-fg block">Exploration Direction</span>
+              <div
+                role="radiogroup"
+                aria-label="Exploration Direction"
+                className="grid grid-cols-3 gap-1 p-1 rounded-md bg-surface-2 border border-line"
+              >
+                {(
+                  [
+                    { id: 'forward', label: 'Forward', hint: 'Forward (Start → End)' },
+                    { id: 'reverse', label: 'Reverse', hint: 'Reverse (End → Start)' },
+                    { id: 'bidirectional', label: 'Bi-Dir', hint: 'Bidirectional (Start ⇄ End)' },
+                  ] as const
+                ).map((opt) => {
+                  const supported = dirSupport[opt.id];
+                  const active = effectiveDirection === opt.id;
+                  const reason = dirSupport.reasons[opt.id];
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={!supported}
+                      title={!supported ? reason || `${opt.hint} unsupported` : opt.hint}
+                      onClick={() => setExplorationDirection(opt.id)}
+                      className={`py-1.5 px-1.5 rounded text-[11px] font-medium transition-colors ${
+                        active
+                          ? 'bg-primary text-primary-fg shadow-xs'
+                          : supported
+                          ? 'text-fg-muted hover:text-fg hover:bg-surface'
+                          : 'text-fg-subtle/40 cursor-not-allowed line-through'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {!isCurrentDirectionSupported && (
+                <p className="text-[11px] text-warning bg-warning-bg border border-warning/20 rounded px-2 py-1 leading-snug">
+                  {dirSupport.reasons[effectiveDirection]}
+                </p>
+              )}
+            </div>
 
             {/* Road Network Controls: Travel profile, Cost mode & Compare mode */}
             <div className="space-y-3 pt-1">
@@ -681,6 +773,7 @@ export function Sidebar() {
                 isBusy ||
                 jobLifecycle === 'computing' ||
                 status === 'running' ||
+                !isCurrentDirectionSupported ||
                 !startCoord ||
                 (!fullSweepMode && !endCoord)
               }
@@ -769,49 +862,123 @@ export function Sidebar() {
                 </div>
               </div>
 
-              {/* Status Badge & Path details */}
+              {/* Live Directional Exploration Feed */}
               {explorationFeed && (
                 <div className="p-2.5 rounded-md bg-surface-2 border border-line space-y-2 text-xs">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-semibold text-fg">Exploration feed</span>
-                    <span className="font-mono text-fg-subtle">
-                      {explorationFeed.pctGraph}% of graph · Open: {explorationFeed.openFrontierSize}
-                    </span>
+                  <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold text-fg">Exploration feed</span>
+                      {explorationFeed.activeDirection === 'reverse' && (
+                        <Badge variant="warning" className="text-[9px]">
+                          Searching from End
+                        </Badge>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPausedFeedIdx(
+                          pausedFeedIdx === null ? playbackIndex : null
+                        )
+                      }
+                      className="px-1.5 py-0.5 rounded border border-line bg-surface text-[10px] font-medium text-fg-muted hover:text-fg transition-colors"
+                    >
+                      {pausedFeedIdx !== null ? 'Resume feed' : 'Pause feed'}
+                    </button>
                   </div>
-                  <div className="w-full h-1.5 rounded-full bg-surface-3 overflow-hidden">
-                    <div
-                      className="h-full bg-primary transition-all duration-100"
-                      style={{
-                        width: `${Math.min(
-                          100,
-                          Math.round((explorationFeed.activeCount / Math.max(1, explorationFeed.totalEvents)) * 100)
-                        )}%`,
-                      }}
-                    />
-                  </div>
+
+                  {explorationFeed.activeDirection === 'bidirectional' ? (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10px] font-mono text-fg-subtle">
+                        <span>→ Fwd {explorationFeed.dirProgress.forwardPct}%</span>
+                        <span>Open: {explorationFeed.openFrontierSize}</span>
+                        <span>{explorationFeed.dirProgress.reversePct}% Rev ←</span>
+                      </div>
+                      {/* Split two-half progress bar filling toward the center */}
+                      <div className="grid grid-cols-2 gap-0.5 h-2 rounded-full bg-surface-3 overflow-hidden">
+                        <div className="flex justify-start bg-surface-3">
+                          <div
+                            className="h-full bg-[#f59e0b] transition-all duration-100"
+                            style={{ width: `${explorationFeed.dirProgress.forwardPct}%` }}
+                          />
+                        </div>
+                        <div className="flex justify-end bg-surface-3">
+                          <div
+                            className="h-full bg-[#d946ef] transition-all duration-100"
+                            style={{ width: `${explorationFeed.dirProgress.reversePct}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10px] font-mono text-fg-subtle">
+                        <span>{explorationFeed.pctGraph}% of graph</span>
+                        <span>Open: {explorationFeed.openFrontierSize}</span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-surface-3 overflow-hidden">
+                        <div
+                          className="h-full bg-primary transition-all duration-100"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.round(
+                                (explorationFeed.activeCount /
+                                  Math.max(1, explorationFeed.totalEvents)) *
+                                  100
+                              )
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {explorationFeed.metInMiddle && (
+                    <div className="px-2 py-1 rounded bg-surface border border-[#22d3ee]/40 text-[11px] font-medium text-fg">
+                      Frontiers met — path found in {graphRun?.visitedNodeCount.toLocaleString()} expansions
+                    </div>
+                  )}
+
                   {explorationFeed.headItem && (
                     <div className="text-[11px] text-fg leading-snug">
+                      <span className="font-mono font-bold mr-1">
+                        {explorationFeed.headItem.isReverse ? '←' : '→'}
+                      </span>
                       <span className="text-fg-muted">Exploring: </span>
                       <span className="font-medium capitalize">{explorationFeed.headItem.highway}</span>
                       {' '}
                       <span className="font-semibold">({explorationFeed.headItem.name})</span>
-                      {' · '}
-                      <span className="font-mono text-fg-subtle">{explorationFeed.headItem.lengthMeters}m</span>
+                      {explorationFeed.headItem.gCost > 0 && (
+                        <span className="font-mono text-[10px] text-fg-subtle ml-1">
+                          g={Math.round(explorationFeed.headItem.gCost)}
+                          {explorationFeed.headItem.fCost > 0
+                            ? ` f=${Math.round(explorationFeed.headItem.fCost)}`
+                            : ''}
+                        </span>
+                      )}
                     </div>
                   )}
-                  <ul className="space-y-1 max-h-28 overflow-y-auto pt-1 border-t border-line">
+
+                  <ul className="space-y-1 max-h-36 overflow-y-auto pt-1 border-t border-line">
                     {explorationFeed.recentItems.map((item) => (
                       <li
                         key={`${item.eventIdx}-${item.edgeId}`}
-                        className="flex items-center justify-between text-[10px] text-fg-muted"
+                        className="flex items-center justify-between text-[10px] text-fg-muted gap-1"
                       >
-                        <span className="truncate pr-2">
-                          <span className="uppercase font-mono text-[9px] px-1 py-0.5 rounded bg-surface border border-line mr-1">
-                            {item.highway}
+                        <span className="truncate">
+                          <span
+                            className={`font-mono font-bold mr-1 ${
+                              item.isReverse ? 'text-[#d946ef]' : 'text-[#f59e0b]'
+                            }`}
+                          >
+                            {item.isReverse ? '←' : '→'}
                           </span>
-                          {item.name}
+                          {item.name} ({item.highway})
                         </span>
-                        <span className="font-mono shrink-0">{item.lengthMeters}m</span>
+                        <span className="font-mono shrink-0 text-[9px] text-fg-subtle">
+                          g={Math.round(item.gCost)}, f={Math.round(item.fCost)}
+                        </span>
                       </li>
                     ))}
                   </ul>

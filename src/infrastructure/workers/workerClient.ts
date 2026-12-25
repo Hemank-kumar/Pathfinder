@@ -11,6 +11,7 @@ import {
   solveTSPExperiment,
 } from '@/domain/analysis/geospatialAnalysis';
 import {
+  ExplorationDirection,
   MapBounds,
   RawTurnRestriction,
   RecordingLevel,
@@ -277,7 +278,8 @@ export class ComputeWorkerClient {
     costMode: GraphCostMode,
     profile: TravelProfile,
     recordingLevel: RecordingLevel = 'full',
-    onRequestCreated?: (requestId: string) => void
+    onRequestCreated?: (requestId: string) => void,
+    explorationDirection: ExplorationDirection = 'forward'
   ): Promise<GraphRun> {
     if (!this.isWorkerSupported()) {
       return runGraphAlgorithm(
@@ -287,7 +289,8 @@ export class ComputeWorkerClient {
         endNode,
         costMode,
         profile,
-        recordingLevel
+        recordingLevel,
+        explorationDirection
       );
     }
 
@@ -307,6 +310,7 @@ export class ComputeWorkerClient {
         costMode,
         profile,
         recordingLevel,
+        explorationDirection,
       },
     }));
     onRequestCreated?.(requestId);

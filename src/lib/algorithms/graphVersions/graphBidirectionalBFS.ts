@@ -5,38 +5,11 @@ import {
   createEmptyGraphRun,
   createTrivialGraphRun,
   getNeighborEdgesForProfile,
+  getReverseEdgesForProfile,
   isValidGraphQuery,
   nowMs,
 } from './graphShared';
-import { getEdgeSpeedForProfile, isEdgeAllowedForProfile } from '@/lib/data/buildGraph';
-
-function getReverseNeighborEdgesForProfile(
-  graph: RoadGraph,
-  u: number,
-  profile: TravelProfile,
-  visit: (prevNode: number, edgeId: number) => void
-): void {
-  const hasFlags = graph.edgeFlags && graph.edgeFlags.length === graph.edgeCount;
-
-  // Incoming directed edges (prevNode -> u)
-  if (graph.revOffsets && graph.revOffsets.length === graph.nodeCount + 1) {
-    for (let i = graph.revOffsets[u]; i < graph.revOffsets[u + 1]; i++) {
-      const eid = graph.revEdgeIds[i];
-      if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[eid], profile)) continue;
-      visit(graph.revSources[i], eid);
-    }
-  }
-
-  // Walking contraflow: outgoing one-way edges can be traversed backwards from target to source
-  if (profile === 'walking') {
-    for (let i = graph.offsets[u]; i < graph.offsets[u + 1]; i++) {
-      const eid = graph.edgeIds[i];
-      if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[eid], 'walking')) continue;
-      if (hasFlags && (graph.edgeFlags[eid] & 1) === 0) continue;
-      visit(graph.targets[i], eid);
-    }
-  }
-}
+import { getEdgeSpeedForProfile } from '@/lib/data/buildGraph';
 
 export function runGraphBidirectionalBFS(
   graph: RoadGraph,
@@ -82,6 +55,7 @@ export function runGraphBidirectionalBFS(
   let visitedNodeCount = 0;
   let exploredEdgeCount = 0;
   let meetNode = -1;
+  let meetEdge = -1;
 
   while (frontierF.length > 0 && frontierB.length > 0 && meetNode === -1) {
     const expandForward = frontierF.length <= frontierB.length;
@@ -94,7 +68,7 @@ export function runGraphBidirectionalBFS(
 
       if (expandForward) {
         if (parentEdgeF[u] !== -1) {
-          collector.record(parentEdgeF[u], parentNodeF[u], u, 0);
+          collector.record(parentEdgeF[u], parentNodeF[u], u, 0, 1.0, 0);
         }
         getNeighborEdgesForProfile(graph, u, profile, (v, eid) => {
           if (meetNode !== -1 || visitedF[v]) return;
@@ -102,32 +76,34 @@ export function runGraphBidirectionalBFS(
           parentNodeF[v] = u;
           parentEdgeF[v] = eid;
           nextLayer.push(v);
-          collector.record(eid, u, v, 1);
+          collector.record(eid, u, v, 1, 1.0, 0);
           if (exploredEdges[eid] === 0) {
             exploredEdges[eid] = 1;
             exploredEdgeCount++;
           }
           if (visitedB[v]) {
             meetNode = v;
+            meetEdge = eid;
           }
         });
       } else {
         if (nextEdgeB[u] !== -1) {
-          collector.record(nextEdgeB[u], nextNodeB[u], u, 0);
+          collector.record(nextEdgeB[u], nextNodeB[u], u, 0, 1.0, 1);
         }
-        getReverseNeighborEdgesForProfile(graph, u, profile, (prev, eid) => {
+        getReverseEdgesForProfile(graph, u, profile, (prev, eid) => {
           if (meetNode !== -1 || visitedB[prev]) return;
           visitedB[prev] = 1;
           nextNodeB[prev] = u;
           nextEdgeB[prev] = eid;
           nextLayer.push(prev);
-          collector.record(eid, u, prev, 1);
+          collector.record(eid, u, prev, 1, 1.0, 1);
           if (exploredEdges[eid] === 0) {
             exploredEdges[eid] = 1;
             exploredEdgeCount++;
           }
           if (visitedF[prev]) {
             meetNode = prev;
+            meetEdge = eid;
           }
         });
       }
@@ -152,6 +128,9 @@ export function runGraphBidirectionalBFS(
       runtimeMs: nowMs() - startTime,
       mode,
       profile,
+      explorationDirection: 'bidirectional',
+      meetingNode: -1,
+      meetingEdge: -1,
     };
   }
 
@@ -201,5 +180,8 @@ export function runGraphBidirectionalBFS(
     runtimeMs: nowMs() - startTime,
     mode,
     profile,
+    explorationDirection: 'bidirectional',
+    meetingNode: meetNode,
+    meetingEdge: meetEdge,
   };
 }

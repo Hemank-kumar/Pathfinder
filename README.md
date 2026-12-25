@@ -118,6 +118,24 @@ Benchmarked on reference hardware (`win32`, Intel i3-1115G4 4 logical cores, `No
 1. **Load road network**: Press **`B`** or click **Draw custom rectangle** to drag a bounding box (or click two opposite corners; press **`Esc`** to cancel), or click **Use map view (~1.2 km²)** / **Explore this box**. Loading progress reports stage transitions (`Querying Overpass…` → `Building graph…` → `Caching extract…` → `Ready`).
 2. **Run search (auto-run & snapping)**: If valid Start and Destination pins already sit inside the newly loaded box, exploration starts automatically. If placed pins fall outside the box, use the one-click **Snap endpoints into box** action (or press **`R`** to run and auto-fit the corridor). The last loaded box key is persisted locally so reopening `/` restores cached graphs without re-fetching Overpass.
 
+## Exploration Direction
+
+Pathfinder 2.0 supports three explicit exploration directions on `RoadGraph`:
+- **Forward (`Start → End`, default)**: Standard search outward along outgoing adjacency (`offsets`) from Start toward Destination.
+- **Reverse (`End → Start`)**: Originates at Destination and expands backwards along **incoming** edges (`revOffsets` / `revSources` / `revEdgeIds`, plus pedestrian contraflow where permitted), enforcing forward turn restrictions (`prohibitedTurns.get(prevEdge)?.has(currEdge)`) so one-way streets are never violated in reverse, and reconstructing routes strictly `Start → End`.
+- **Bidirectional (`Start ⇄ End`)**: Runs dual-origin search with distinct frontier colors (amber for forward `→`, magenta for reverse `←`, cyan meeting highlight) and strict optimality stopping conditions:
+  - **Dijkstra / BFS**: `min_g_forward + min_g_reverse >= best_path_cost`
+  - **A\***: `min(min_f_forward, min_f_reverse) >= best_path_cost`
+
+| Algorithm | Forward | Reverse | Bidirectional |
+|---|---|---|---|
+| **A\*** | Supported | Supported | Supported (Bi-A\*) |
+| **Dijkstra** | Supported | Supported | Supported (Bi-Dijkstra) |
+| **BFS** | Supported | Supported | Supported (Bi-BFS, unweighted) |
+| **Greedy Best-First / Weighted A\*** | Supported | Supported | Gated (unsupported bidirectionally) |
+| **DFS / Yen's K-SP / LPA\* / D\* Lite** | Supported | Supported | Gated (single-direction) |
+| **Full Network Sweep (`full_bfs` / `full_dfs`)** | Supported | Gated | Gated |
+
 ---
 
 ## License & Attribution

@@ -1,4 +1,4 @@
-import { RecordingLevel, TravelProfile } from '@/domain/types';
+import { ExplorationDirection, RecordingLevel, TravelProfile } from '@/domain/types';
 
 export interface AlternativeRoute {
   pathNodes: Int32Array;
@@ -14,9 +14,12 @@ export interface GraphRun {
   toNodes: Int32Array;       // node reached
   kinds: Uint8Array;         // 0 = explored (visited), 1 = frontier/discovered
   edgeFractions?: Float32Array; // 0..1 fraction along edge geometry reached per event
+  directions?: Uint8Array;   // 0 = forward (Start -> End), 1 = reverse (End -> Start)
+  gCosts?: Float32Array;     // accumulated cost g at event recording time
+  fCosts?: Float32Array;     // heuristic/total priority f at event recording time
   // final result
-  pathNodes: Int32Array;     // ordered node ids of the final route (empty if none)
-  pathEdges: Int32Array;     // ordered edge ids of the final route
+  pathNodes: Int32Array;     // ordered node ids of the final route (Start -> End)
+  pathEdges: Int32Array;     // ordered edge ids of the final route (Start -> End)
   alternativePaths?: AlternativeRoute[];
   found: boolean;
   visitedNodeCount: number;
@@ -28,6 +31,9 @@ export interface GraphRun {
   profile?: TravelProfile;
   recordingLevel?: RecordingLevel;
   truncatedEvents?: boolean;
+  explorationDirection?: ExplorationDirection;
+  meetingNode?: number;
+  meetingEdge?: number;
 }
 
 export type GraphCostMode = 'shortest' | 'fastest';
@@ -46,6 +52,9 @@ export class EventCollector {
   public toNodes: Int32Array;
   public kinds: Uint8Array;
   public edgeFractions: Float32Array;
+  public directions: Uint8Array;
+  public gCosts: Float32Array;
+  public fCosts: Float32Array;
 
   constructor(
     initialCapacity: number = 1024,
@@ -64,6 +73,9 @@ export class EventCollector {
     this.toNodes = new Int32Array(this.capacity);
     this.kinds = new Uint8Array(this.capacity);
     this.edgeFractions = new Float32Array(this.capacity);
+    this.directions = new Uint8Array(this.capacity);
+    this.gCosts = new Float32Array(this.capacity);
+    this.fCosts = new Float32Array(this.capacity);
   }
 
   public record(
@@ -71,7 +83,10 @@ export class EventCollector {
     fromNode: number,
     toNode: number,
     kind: number,
-    fraction: number = 1.0
+    fraction: number = 1.0,
+    direction: number = 0,
+    gCost: number = 0,
+    fCost: number = 0
   ): void {
     if (this.level === 'none') return;
     // In compact mode, record only settled edges (kind === 0) to halve event volume
@@ -90,6 +105,9 @@ export class EventCollector {
     this.toNodes[this.count] = toNode;
     this.kinds[this.count] = kind;
     this.edgeFractions[this.count] = Math.max(0, Math.min(1, fraction));
+    this.directions[this.count] = direction === 1 ? 1 : 0;
+    this.gCosts[this.count] = Number.isFinite(gCost) ? gCost : 0;
+    this.fCosts[this.count] = Number.isFinite(fCost) ? fCost : 0;
     this.count++;
   }
 
@@ -117,6 +135,18 @@ export class EventCollector {
     const newFractions = new Float32Array(this.capacity);
     newFractions.set(this.edgeFractions);
     this.edgeFractions = newFractions;
+
+    const newDirs = new Uint8Array(this.capacity);
+    newDirs.set(this.directions);
+    this.directions = newDirs;
+
+    const newGCosts = new Float32Array(this.capacity);
+    newGCosts.set(this.gCosts);
+    this.gCosts = newGCosts;
+
+    const newFCosts = new Float32Array(this.capacity);
+    newFCosts.set(this.fCosts);
+    this.fCosts = newFCosts;
   }
 
   public finish(): {
@@ -125,6 +155,9 @@ export class EventCollector {
     toNodes: Int32Array;
     kinds: Uint8Array;
     edgeFractions: Float32Array;
+    directions: Uint8Array;
+    gCosts: Float32Array;
+    fCosts: Float32Array;
     recordingLevel: RecordingLevel;
     truncatedEvents: boolean;
   } {
@@ -135,6 +168,9 @@ export class EventCollector {
         toNodes: new Int32Array(0),
         kinds: new Uint8Array(0),
         edgeFractions: new Float32Array(0),
+        directions: new Uint8Array(0),
+        gCosts: new Float32Array(0),
+        fCosts: new Float32Array(0),
         recordingLevel: this.level,
         truncatedEvents: false,
       };
@@ -146,6 +182,9 @@ export class EventCollector {
       toNodes: this.toNodes.slice(0, this.count),
       kinds: this.kinds.slice(0, this.count),
       edgeFractions: this.edgeFractions.slice(0, this.count),
+      directions: this.directions.slice(0, this.count),
+      gCosts: this.gCosts.slice(0, this.count),
+      fCosts: this.fCosts.slice(0, this.count),
       recordingLevel: this.level,
       truncatedEvents: this.truncated,
     };

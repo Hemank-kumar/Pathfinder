@@ -24,6 +24,8 @@ export type JobLifecycleState =
 
 export type RecordingLevel = 'none' | 'compact' | 'full';
 
+export type ExplorationDirection = 'forward' | 'reverse' | 'bidirectional';
+
 export interface RoadWay {
   id: number;
   type: string;

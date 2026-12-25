@@ -9,8 +9,11 @@ export function Legend() {
   const legendItems = [
     { label: 'Start point', color: 'var(--viz-start)', border: true },
     { label: 'End point', color: 'var(--viz-end)', border: true },
-    { label: 'Active frontier', color: 'var(--viz-frontier)', border: false },
-    { label: 'Explored streets', color: 'var(--viz-visited)', border: false },
+    { label: 'Forward frontier (→)', color: 'var(--viz-frontier)', border: false },
+    { label: 'Forward explored (→)', color: 'var(--viz-visited)', border: false },
+    { label: 'Reverse frontier (←)', color: '#d946ef', border: false },
+    { label: 'Reverse explored (←)', color: '#8b5cf6', border: false },
+    { label: 'Frontiers met / bridge', color: '#22d3ee', border: false },
     { label: 'Final route', color: 'var(--viz-path)', border: false },
     { label: 'Street network', color: 'var(--viz-road)', border: true },
   ];

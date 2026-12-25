@@ -3,7 +3,6 @@ import {
   RoadGraph,
   areNodesReachableUndirected,
   getEdgeSpeedForProfile,
-  isEdgeAllowedForProfile,
 } from '@/lib/data/buildGraph';
 import { PriorityQueue } from '@/lib/utils/priorityQueue';
 import { EventCollector, GraphCostMode, GraphRun } from './types';
@@ -11,44 +10,12 @@ import {
   createEmptyGraphRun,
   createTrivialGraphRun,
   getNeighborEdgesForProfile,
+  getReverseEdgesForProfile,
   isValidGraphQuery,
   nowMs,
   resolveEdgeCost,
 } from './graphShared';
-
-function getReverseWeightedNeighbors(
-  graph: RoadGraph,
-  u: number,
-  profile: TravelProfile,
-  visit: (prevNode: number, edgeId: number, length: number, speed: number) => void
-): void {
-  const hasFlags = graph.edgeFlags && graph.edgeFlags.length === graph.edgeCount;
-
-  if (graph.revOffsets && graph.revOffsets.length === graph.nodeCount + 1) {
-    for (let i = graph.revOffsets[u]; i < graph.revOffsets[u + 1]; i++) {
-      const eid = graph.revEdgeIds[i];
-      if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[eid], profile)) continue;
-      const spd =
-        graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
-          ? getEdgeSpeedForProfile(graph, eid, profile)
-          : graph.edgeSpeeds[eid];
-      visit(graph.revSources[i], eid, graph.edgeLengths[eid], spd);
-    }
-  }
-
-  if (profile === 'walking') {
-    for (let i = graph.offsets[u]; i < graph.offsets[u + 1]; i++) {
-      const eid = graph.edgeIds[i];
-      if (hasFlags && !isEdgeAllowedForProfile(graph.edgeFlags[eid], 'walking')) continue;
-      if (hasFlags && (graph.edgeFlags[eid] & 1) === 0) continue;
-      const spd =
-        graph.edgeHighwayCodes && graph.edgeHighwayCodes.length === graph.edgeCount
-          ? getEdgeSpeedForProfile(graph, eid, 'walking')
-          : graph.edgeSpeeds[eid];
-      visit(graph.targets[i], eid, graph.lengths[i], spd);
-    }
-  }
-}
+import { runTurnAwareBidirectionalWeighted } from './graphBidirectionalTurnAware';
 
 export function runGraphBidirectionalDijkstra(
   graph: RoadGraph,
@@ -61,17 +28,49 @@ export function runGraphBidirectionalDijkstra(
   const startTime = nowMs();
 
   if (!isValidGraphQuery(graph, startNode, endNode)) {
-    return createEmptyGraphRun(mode, nowMs() - startTime, profile);
+    return {
+      ...createEmptyGraphRun(mode, nowMs() - startTime, profile),
+      explorationDirection: 'bidirectional',
+      meetingNode: -1,
+      meetingEdge: -1,
+    };
   }
   if (startNode === endNode) {
-    return createTrivialGraphRun(startNode, mode, startTime, profile);
+    return {
+      ...createTrivialGraphRun(startNode, mode, startTime, profile),
+      explorationDirection: 'bidirectional',
+      meetingNode: startNode,
+      meetingEdge: -1,
+    };
   }
   if (
     graph.componentIds &&
     graph.componentIds.length === graph.nodeCount &&
     !areNodesReachableUndirected(graph, startNode, endNode)
   ) {
-    return createEmptyGraphRun(mode, nowMs() - startTime, profile);
+    return {
+      ...createEmptyGraphRun(mode, nowMs() - startTime, profile),
+      explorationDirection: 'bidirectional',
+      meetingNode: -1,
+      meetingEdge: -1,
+    };
+  }
+
+  if (
+    profile !== 'walking' &&
+    graph.prohibitedTurns &&
+    graph.prohibitedTurns.size > 0
+  ) {
+    return runTurnAwareBidirectionalWeighted(
+      graph,
+      startNode,
+      endNode,
+      mode,
+      profile,
+      recordingLevel,
+      null,
+      null
+    );
   }
 
   const collector = new EventCollector(
@@ -101,12 +100,15 @@ export function runGraphBidirectionalDijkstra(
 
   let bestMu = Infinity;
   let meetNode = -1;
+  let meetEdge = -1;
   let visitedNodeCount = 0;
   let exploredEdgeCount = 0;
 
   while (!pqF.isEmpty() && !pqB.isEmpty()) {
     const topF = pqF.peekPriority() ?? Infinity;
     const topB = pqB.peekPriority() ?? Infinity;
+    // Standard bidirectional Dijkstra stopping condition:
+    // Stop only once min_g_forward + min_g_reverse >= best_path_cost so no shorter path exists.
     if (topF + topB >= bestMu) break;
 
     if (topF <= topB) {
@@ -116,11 +118,12 @@ export function runGraphBidirectionalDijkstra(
       visitedNodeCount++;
 
       if (parentEdgeF[u] !== -1) {
-        collector.record(parentEdgeF[u], parentNodeF[u], u, 0);
+        collector.record(parentEdgeF[u], parentNodeF[u], u, 0, 1.0, 0, distF[u], distF[u]);
       }
       if (settledB[u] && distF[u] + distB[u] < bestMu) {
         bestMu = distF[u] + distB[u];
         meetNode = u;
+        meetEdge = nextEdgeB[u] !== -1 ? nextEdgeB[u] : parentEdgeF[u];
       }
 
       getNeighborEdgesForProfile(graph, u, profile, (v, eid, len, spd) => {
@@ -133,7 +136,7 @@ export function runGraphBidirectionalDijkstra(
           parentEdgeF[v] = eid;
           pqF.push(v, cand);
 
-          collector.record(eid, u, v, 1);
+          collector.record(eid, u, v, 1, 1.0, 0, cand, cand);
           if (exploredEdges[eid] === 0) {
             exploredEdges[eid] = 1;
             exploredEdgeCount++;
@@ -141,6 +144,7 @@ export function runGraphBidirectionalDijkstra(
           if (distB[v] < Infinity && cand + distB[v] < bestMu) {
             bestMu = cand + distB[v];
             meetNode = v;
+            meetEdge = eid;
           }
         }
       });
@@ -151,14 +155,15 @@ export function runGraphBidirectionalDijkstra(
       visitedNodeCount++;
 
       if (nextEdgeB[u] !== -1) {
-        collector.record(nextEdgeB[u], nextNodeB[u], u, 0);
+        collector.record(nextEdgeB[u], nextNodeB[u], u, 0, 1.0, 1, distB[u], distB[u]);
       }
       if (settledF[u] && distF[u] + distB[u] < bestMu) {
         bestMu = distF[u] + distB[u];
         meetNode = u;
+        meetEdge = parentEdgeF[u] !== -1 ? parentEdgeF[u] : nextEdgeB[u];
       }
 
-      getReverseWeightedNeighbors(graph, u, profile, (prev, eid, len, spd) => {
+      getReverseEdgesForProfile(graph, u, profile, (prev, eid, len, spd) => {
         if (settledB[prev]) return;
         const cost = resolveEdgeCost(len, spd, mode);
         const cand = distB[u] + cost;
@@ -168,7 +173,7 @@ export function runGraphBidirectionalDijkstra(
           nextEdgeB[prev] = eid;
           pqB.push(prev, cand);
 
-          collector.record(eid, u, prev, 1);
+          collector.record(eid, u, prev, 1, 1.0, 1, cand, cand);
           if (exploredEdges[eid] === 0) {
             exploredEdges[eid] = 1;
             exploredEdgeCount++;
@@ -176,6 +181,7 @@ export function runGraphBidirectionalDijkstra(
           if (distF[prev] < Infinity && distF[prev] + cand < bestMu) {
             bestMu = distF[prev] + cand;
             meetNode = prev;
+            meetEdge = eid;
           }
         }
       });
@@ -196,6 +202,9 @@ export function runGraphBidirectionalDijkstra(
       runtimeMs: nowMs() - startTime,
       mode,
       profile,
+      explorationDirection: 'bidirectional',
+      meetingNode: -1,
+      meetingEdge: -1,
     };
   }
 
@@ -245,5 +254,8 @@ export function runGraphBidirectionalDijkstra(
     runtimeMs: nowMs() - startTime,
     mode,
     profile,
+    explorationDirection: 'bidirectional',
+    meetingNode: meetNode,
+    meetingEdge: meetEdge,
   };
 }

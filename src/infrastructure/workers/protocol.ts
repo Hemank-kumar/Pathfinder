@@ -1,4 +1,5 @@
 import {
+  ExplorationDirection,
   MapBounds,
   RawTurnRestriction,
   RecordingLevel,
@@ -140,6 +141,7 @@ export type WorkerRequest =
       costMode: GraphCostMode;
       profile: TravelProfile;
       recordingLevel: RecordingLevel;
+      explorationDirection?: ExplorationDirection;
     }
   | {
       type: 'RUN_GRID_SEARCH';
@@ -352,6 +354,15 @@ export function collectGraphRunTransferables(run: GraphRun): Transferable[] {
   ];
   if (run.edgeFractions) {
     buffers.push(run.edgeFractions.buffer);
+  }
+  if (run.directions) {
+    buffers.push(run.directions.buffer);
+  }
+  if (run.gCosts) {
+    buffers.push(run.gCosts.buffer);
+  }
+  if (run.fCosts) {
+    buffers.push(run.fCosts.buffer);
   }
   if (run.alternativePaths) {
     for (const alt of run.alternativePaths) {

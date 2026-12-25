@@ -57,7 +57,7 @@ function runTurnAwareDijkstra(
     if (cost < gEdge[e]) {
       gEdge[e] = cost;
       pq.push(e, cost);
-      collector.record(e, startNode, v, 1);
+      collector.record(e, startNode, v, 1, 1.0, 0, cost, cost);
       if (exploredEdges[e] === 0) {
         exploredEdges[e] = 1;
         exploredEdgeCount++;
@@ -79,7 +79,7 @@ function runTurnAwareDijkstra(
       visitedNodes[u] = 1;
       visitedNodeCount++;
     }
-    collector.record(e, fromU, u, 0);
+    collector.record(e, fromU, u, 0, 1.0, 0, gEdge[e], gEdge[e]);
 
     if (u === endNode) {
       goalEdge = e;
@@ -105,7 +105,7 @@ function runTurnAwareDijkstra(
         gEdge[nextEdge] = tentativeG;
         parentEdgeState[nextEdge] = e;
         pq.push(nextEdge, tentativeG);
-        collector.record(nextEdge, u, v, 1);
+        collector.record(nextEdge, u, v, 1, 1.0, 0, tentativeG, tentativeG);
         if (exploredEdges[nextEdge] === 0) {
           exploredEdges[nextEdge] = 1;
           exploredEdgeCount++;
@@ -165,6 +165,7 @@ function runTurnAwareDijkstra(
     runtimeMs: nowMs() - startTime,
     mode,
     profile,
+    explorationDirection: 'forward',
   };
 }
 
@@ -239,7 +240,7 @@ export function runGraphDijkstra(
     visitedNodeCount++;
 
     if (parentEdge[u] !== -1) {
-      collector.record(parentEdge[u], parentNode[u], u, 0 /* settled */);
+      collector.record(parentEdge[u], parentNode[u], u, 0 /* settled */, 1.0, 0, gScore[u], gScore[u]);
     }
 
     if (u === endNode) {
@@ -259,7 +260,7 @@ export function runGraphDijkstra(
         parentEdge[v] = edgeId;
         pq.push(v, tentativeG);
 
-        collector.record(edgeId, u, v, 1 /* frontier */);
+        collector.record(edgeId, u, v, 1 /* frontier */, 1.0, 0, tentativeG, tentativeG);
         if (exploredEdges[edgeId] === 0) {
           exploredEdges[edgeId] = 1;
           exploredEdgeCount++;
